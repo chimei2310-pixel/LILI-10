@@ -1534,6 +1534,8 @@
         let isCloudPulling = false;
         let isCloudPushing = false;
         let lastCloudSnapshotHash = '';
+        let localDirtyUntil = 0;
+        let localUpdatedAt = 0;
 
         function refreshLastSyncTimeDisplay() {
             const el = document.getElementById('lastSyncTimeText');
@@ -1545,6 +1547,7 @@
 
         function buildSharedCloudPayload() {
             return {
+                updatedAt: localUpdatedAt || Date.now(),
                 defaultYear: state.defaultYear,
                 defaultMonth: state.defaultMonth,
                 staff: state.staff,
@@ -1557,7 +1560,12 @@
         }
 
         async function pushStateToCloud() {
-            if (!CLOUD_SYNC_URL || isCloudPushing) return;
+            if (!CLOUD_SYNC_URL) return;
+            // 若前一次正在上傳，標記需補傳一次最新狀態，確保最後一次修改（如暫排藍底）100% 送達雲端
+            if (isCloudPushing) {
+                window.__pendingCloudPush = true;
+                return;
+            }
             isCloudPushing = true;
             try {
                 const payloadStr = JSON.stringify(buildSharedCloudPayload());
@@ -1565,6 +1573,7 @@
                 await fetch(CLOUD_SYNC_URL, {
                     method: 'POST',
                     mode: 'no-cors',
+                    keepalive: true,
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                     body: payloadStr
                 });
@@ -1573,22 +1582,38 @@
                 console.warn('背景上傳 Google 雲端試算表失敗', e);
             } finally {
                 isCloudPushing = false;
+                if (window.__pendingCloudPush) {
+                    window.__pendingCloudPush = false;
+                    pushStateToCloud();
+                }
             }
         }
 
         async function pullStateFromCloud(options = {}) {
             const { silent = true, isInitial = false } = options;
             if (!CLOUD_SYNC_URL || isCloudPulling || isCloudPushing) return false;
+            // 本機剛儲存異動後的 15 秒保護期內，禁止背景輪詢拿尚未寫完的舊雲端資料覆蓋畫面
+            if (!isInitial && silent && Date.now() < localDirtyUntil) {
+                return false;
+            }
             isCloudPulling = true;
             try {
                 const res = await fetch(`${CLOUD_SYNC_URL}?t=${Date.now()}`, { cache: 'no-store' });
                 const json = await res.json();
                 if (json && json.ok) {
                     if (json.hasData && json.data && typeof json.data === 'object') {
-                        const incomingStr = JSON.stringify(json.data);
+                        const d = json.data;
+                        const remoteUpdatedAt = Number(d.updatedAt || 0);
+                        // 若雲端資料時間戳記比本機剛存的版本還舊，跳過覆蓋並補推最新本機資料
+                        if (!isInitial && remoteUpdatedAt > 0 && localUpdatedAt > 0 && remoteUpdatedAt < localUpdatedAt) {
+                            isCloudPulling = false;
+                            await pushStateToCloud();
+                            return false;
+                        }
+                        const incomingStr = JSON.stringify(d);
                         if (incomingStr !== lastCloudSnapshotHash) {
                             lastCloudSnapshotHash = incomingStr;
-                            const d = json.data;
+                            if (remoteUpdatedAt > localUpdatedAt) localUpdatedAt = remoteUpdatedAt;
                             let needRepairCloud = false;
 
                             if (typeof d.defaultYear === 'number') state.defaultYear = d.defaultYear;
@@ -1606,7 +1631,9 @@
                             if (d.holidays && typeof d.holidays === 'object') state.holidays = d.holidays;
 
                             // 依標準人員 ID 救回各月份班表資料，若 2027-1 基準班表為空則自動還原
-                            const mergedRawSchedules = { ...state.schedules, ...(d.schedules && typeof d.schedules === 'object' ? d.schedules : {}) };
+                            const mergedRawSchedules = isInitial
+                                ? { ...state.schedules, ...(d.schedules && typeof d.schedules === 'object' ? d.schedules : {}) }
+                                : (d.schedules && typeof d.schedules === 'object' ? d.schedules : state.schedules);
                             const schedFix = repairAllSchedulesByStaff(mergedRawSchedules, state.staff);
                             state.schedules = schedFix.schedules;
                             if (schedFix.repaired) needRepairCloud = true;
@@ -1670,6 +1697,10 @@
 
         function saveState(skipCloudPush = false) {
             try {
+                if (!skipCloudPush) {
+                    localUpdatedAt = Date.now();
+                    localDirtyUntil = localUpdatedAt + 15000;
+                }
                 localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
                 refreshLastSyncTimeDisplay();
             } catch (e) {
