@@ -433,7 +433,7 @@
                             <span class="font-extrabold text-slate-800">特休借休時數</span>
                         </label>
                         <div class="flex items-center gap-1.5">
-                            <span class="font-black text-indigo-600">v</span>
+                            <span class="font-black text-indigo-600">V-</span>
                             <input type="number" step="0.5" min="0" id="noteAnnualBorrowHours" placeholder="時數"
                                 oninput="syncHoursCheckbox('noteAnnualBorrowHours', 'noteAnnualBorrowCheck')"
                                 class="w-20 px-2 py-1 rounded-lg border border-slate-300 bg-slate-50 focus:bg-white text-center font-bold text-slate-800 focus:outline-none">
@@ -1364,18 +1364,142 @@
                 });
             });
 
-            // 檢查 2027-1 基準班表是否有資料，若全空則自動還原 2027 年 1 月完整班表
-            const jan2027 = fixedSchedules['2027-1'] || {};
-            const hasJan2027Data = staffList.some(p => {
-                const row = jan2027[p.id] || {};
-                return Object.values(row).some(cell => cell && cell.shift && String(cell.shift).trim() !== '');
+            // 檢查 2027-1 基準班表是否為空，若被清空則自動還原完整 19 人預設班表
+            const jan2027 = fixedSchedules['2027-1'];
+            const hasJanData = jan2027 && staffList.some(p => {
+                const r = jan2027[p.id] || {};
+                return Object.values(r).some(c => c && c.shift && String(c.shift).trim() !== '');
             });
-            if (!hasJan2027Data) {
+            if (!hasJanData) {
                 fixedSchedules['2027-1'] = buildInitialJan2027Schedule();
                 repaired = true;
             }
 
             return { schedules: fixedSchedules, repaired };
+        }
+
+        function normalizeAndRepairShiftDefs(rawDefs) {
+            const baseDefs = DEFAULT_SHIFT_DEFINITIONS.map(d => ({ ...d }));
+            if (!Array.isArray(rawDefs) || rawDefs.length === 0) {
+                return { list: baseDefs, repaired: true };
+            }
+            let repaired = false;
+            const byCode = new Map();
+            baseDefs.forEach(d => byCode.set(d.code, { ...d }));
+
+            rawDefs.forEach(item => {
+                if (!item || typeof item !== 'object') {
+                    repaired = true;
+                    return;
+                }
+                const code = String(item.code || '').trim();
+                if (!code) {
+                    repaired = true;
+                    return;
+                }
+                const base = byCode.get(code);
+                const validLabel = (item.label && item.label !== 'undefined')
+                    ? item.label
+                    : (item.name || item.desc || (base ? base.label : code));
+                let validCategory = item.category || (base ? base.category : 'day');
+
+                // 強制確保例休、特休與假別維持紅字分類，小夜維持綠字分類
+                if (COUNTED_LEAVE_CODES.has(code)) validCategory = 'leave_count';
+                else if (EXCLUDED_LEAVE_CODES.has(code)) validCategory = 'leave_exclude';
+                else if (HALF_DAY_SHIFT_CODES.has(code)) validCategory = 'half';
+                else if (['S2', 'E6', 'E△', 'E▲'].includes(code)) validCategory = 'evening';
+                else if (code === 'N') validCategory = 'night';
+
+                if (!item.label || item.label === 'undefined' || item.category !== validCategory) {
+                    repaired = true;
+                }
+
+                byCode.set(code, {
+                    code,
+                    label: validLabel,
+                    category: validCategory,
+                    start: item.start !== undefined ? item.start : (base ? base.start : ''),
+                    end: item.end !== undefined ? item.end : (base ? base.end : '')
+                });
+            });
+
+            return { list: Array.from(byCode.values()), repaired };
+        }
+
+        function normalizeAndRepairLogs(rawLogs, staffList) {
+            if (!Array.isArray(rawLogs)) return { list: [], repaired: false };
+            let repaired = false;
+            const list = rawLogs.map((item, idx) => {
+                if (!item || typeof item !== 'object') {
+                    repaired = true;
+                    return null;
+                }
+                const log = { ...item };
+                if (!log.id) {
+                    log.id = `LOG_MIG_${idx}_${String(log.timestamp || '').replace(/\D/g, '')}`;
+                    repaired = true;
+                }
+                const cleanTarget = stripPositionPrefix(log.targetName || log.target || '');
+                const rawTargetNo = String(log.targetStaffNo || log.staffNo || '').trim().toUpperCase();
+                const matchedStaff = (staffList || []).find(s =>
+                    (log.targetId && s.id === log.targetId) ||
+                    (rawTargetNo && String(s.staffNo).toUpperCase() === rawTargetNo) ||
+                    (cleanTarget && (s.fullName === cleanTarget || s.name === cleanTarget || cleanTarget.includes(s.fullName) || cleanTarget.includes(s.name)))
+                );
+                if (matchedStaff && log.targetId !== matchedStaff.id) {
+                    log.targetId = matchedStaff.id;
+                    repaired = true;
+                }
+                if (!log.targetName && matchedStaff) {
+                    log.targetName = matchedStaff.fullName || matchedStaff.name;
+                    repaired = true;
+                }
+                // 相容各種舊欄位狀態，確保「尚未確認」與「委託主管更改」提醒完整重現
+                if (!log.hrStatus) {
+                    if (log.needSupervisorHelp || log.supervisorHelp || log.status === 'help_requested') {
+                        log.hrStatus = 'help_requested';
+                    } else if (log.hrConfirmed || log.isConfirmed || log.status === 'confirmed') {
+                        log.hrStatus = 'confirmed';
+                    } else if (log.requireHrConfirm !== false && log.oldShift !== log.newShift) {
+                        log.hrStatus = 'pending';
+                    } else {
+                        log.hrStatus = 'note_done';
+                    }
+                    repaired = true;
+                }
+                if (log.hrStatus === 'pending' || log.hrStatus === 'help_requested') {
+                    log.requireHrConfirm = true;
+                }
+                return log;
+            }).filter(Boolean);
+            return { list, repaired };
+        }
+
+        function mergeAuditLogs(localLogs, cloudLogs, staffList) {
+            const normLocal = normalizeAndRepairLogs(localLogs, staffList);
+            const normCloud = normalizeAndRepairLogs(cloudLogs, staffList);
+            const byId = new Map();
+            // 先放入雲端紀錄，再以本機較新狀態覆蓋同 ID 紀錄，確保雙方紀錄都不會被洗掉
+            normCloud.list.forEach(l => byId.set(l.id, l));
+            normLocal.list.forEach(l => {
+                const existing = byId.get(l.id);
+                if (!existing) {
+                    byId.set(l.id, l);
+                } else {
+                    const merged = { ...existing, ...l };
+                    if (existing.hrStatus === 'confirmed' || l.hrStatus === 'confirmed') {
+                        merged.hrStatus = 'confirmed';
+                        merged.hrConfirmedBy = l.hrConfirmedBy || existing.hrConfirmedBy || '';
+                        merged.hrConfirmedAt = l.hrConfirmedAt || existing.hrConfirmedAt || '';
+                    }
+                    byId.set(l.id, merged);
+                }
+            });
+            const mergedList = Array.from(byId.values()).sort((a, b) =>
+                String(b.timestamp || '').localeCompare(String(a.timestamp || ''))
+            );
+            const changed = normCloud.repaired || mergedList.length !== normCloud.list.length;
+            return { list: mergedList, changed };
         }
 
         // ==================== 全域系統狀態 ====================
@@ -1475,7 +1599,10 @@
                             state.staff = staffFix.list;
                             if (staffFix.repaired) needRepairCloud = true;
 
-                            if (Array.isArray(d.shiftDefs) && d.shiftDefs.length > 0) state.shiftDefs = d.shiftDefs;
+                            const shiftDefFix = normalizeAndRepairShiftDefs(d.shiftDefs);
+                            state.shiftDefs = shiftDefFix.list;
+                            if (shiftDefFix.repaired) needRepairCloud = true;
+
                             if (d.holidays && typeof d.holidays === 'object') state.holidays = d.holidays;
 
                             // 依標準人員 ID 救回各月份班表資料，若 2027-1 基準班表為空則自動還原
@@ -1485,7 +1612,11 @@
                             if (schedFix.repaired) needRepairCloud = true;
 
                             if (d.hrConfirmed && typeof d.hrConfirmed === 'object') state.hrConfirmed = d.hrConfirmed;
-                            if (Array.isArray(d.logs)) state.logs = d.logs;
+
+                            // 智慧合併並修復異動紀錄，防止雲端舊欄位格式導致提醒與紀錄消失
+                            const logsFix = mergeAuditLogs(state.logs, Array.isArray(d.logs) ? d.logs : [], state.staff);
+                            state.logs = logsFix.list;
+                            if (logsFix.changed) needRepairCloud = true;
 
                             if (state.currentUser) {
                                 const refreshedUser = state.staff.find(s => s.id === state.currentUser.id || String(s.staffNo).toUpperCase() === String(state.currentUser.staffNo).toUpperCase());
@@ -1507,6 +1638,9 @@
 
                             updateAuthUI();
                             renderMainSchedule();
+                            if (isInitial && state.currentUser) {
+                                checkAndShowLoginPendingModal();
+                            }
                             const logsModal = document.getElementById('logsModal');
                             if (logsModal && !logsModal.classList.contains('hidden')) {
                                 renderLogsTable();
@@ -1577,9 +1711,9 @@
             const staffFix = normalizeAndRepairStaffList(state.staff);
             state.staff = staffFix.list;
 
-            if (!Array.isArray(state.shiftDefs) || state.shiftDefs.length === 0) {
-                state.shiftDefs = DEFAULT_SHIFT_DEFINITIONS.map(d => ({ ...d }));
-            }
+            const shiftDefFix = normalizeAndRepairShiftDefs(state.shiftDefs);
+            state.shiftDefs = shiftDefFix.list;
+
             const schedFix = repairAllSchedulesByStaff(state.schedules, state.staff);
             state.schedules = schedFix.schedules;
 
@@ -1589,9 +1723,8 @@
             if (!state.hrConfirmed || typeof state.hrConfirmed !== 'object') {
                 state.hrConfirmed = {};
             }
-            if (!Array.isArray(state.logs)) {
-                state.logs = [];
-            }
+            const logsFix = normalizeAndRepairLogs(Array.isArray(state.logs) ? state.logs : [], state.staff);
+            state.logs = logsFix.list;
         }
 
         // ==================== 核心工具與日期統計計算函式 ====================
@@ -1655,17 +1788,16 @@
         function getShiftTextClass(code) {
             const clean = String(code || '').trim();
             if (!clean) return 'text-slate-400';
+            if (COUNTED_LEAVE_CODES.has(clean) || EXCLUDED_LEAVE_CODES.has(clean)) return 'shift-text-leave';
+            if (['S2', 'W7', 'E6', 'E△', 'E▲'].includes(clean)) return 'shift-text-evening';
+            if (clean === 'N') return 'shift-text-night';
             const def = getShiftDef(clean);
             if (def) {
                 if (def.category === 'leave_count' || def.category === 'leave_exclude') return 'shift-text-leave';
                 if (def.category === 'evening') return 'shift-text-evening';
                 if (def.category === 'night') return 'shift-text-night';
-                if (clean === 'W7') return 'shift-text-evening';
                 return 'shift-text-day';
             }
-            if (COUNTED_LEAVE_CODES.has(clean) || EXCLUDED_LEAVE_CODES.has(clean)) return 'shift-text-leave';
-            if (['S2', 'W7', 'E6', 'E△', 'E▲'].includes(clean)) return 'shift-text-evening';
-            if (clean === 'N') return 'shift-text-night';
             return 'shift-text-day';
         }
 
@@ -2393,7 +2525,7 @@
                     const subParts = [];
                     if (cell.addHours > 0) subParts.push(`+${cell.addHours}h`);
                     if (cell.borrowHours > 0) subParts.push(`-${cell.borrowHours}h`);
-                    if (cell.annualBorrowHours > 0) subParts.push(`v${cell.annualBorrowHours}`);
+                    if (cell.annualBorrowHours > 0) subParts.push(`V-${cell.annualBorrowHours}`);
                     const subTag = subParts.length > 0
                         ? `<div class="text-[10px] leading-none text-amber-800 font-extrabold mt-0.5">${subParts.join(' ')}</div>`
                         : '';
@@ -2624,7 +2756,7 @@
             if (temp) noteTags.push('暫排（藍底）');
             if (addHours > 0) noteTags.push(`加時數 +${addHours}hr`);
             if (borrowHours > 0) noteTags.push(`借休時數 -${borrowHours}hr`);
-            if (annualBorrowHours > 0) noteTags.push(`特休借休 v${annualBorrowHours}`);
+            if (annualBorrowHours > 0) noteTags.push(`特休借休 V-${annualBorrowHours}`);
             if (reasonText) noteTags.push(reasonText);
 
             // 判斷是否僅異動 5 項班別狀態備註（班別本身未變更且無雙向調班）
