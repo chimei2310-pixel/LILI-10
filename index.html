@@ -166,9 +166,9 @@
                 <div>
                     <div class="flex items-center gap-2 flex-wrap">
                         <h1 class="text-sm sm:text-base font-black tracking-wide text-white">醫療服務組智慧雲端班表系統</h1>
-                        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
-                            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                            已與雲端同步
+                        <span id="cloudSyncBadge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
+                            <span id="cloudSyncDot" class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                            <span id="cloudSyncLabel">已與雲端同步</span>
                         </span>
                         <span id="lastSyncTimeText" class="text-[11px] text-slate-300 font-mono">最後更新：--:--:--</span>
                         <button type="button" onclick="manualCloudSync()" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold transition">
@@ -1609,6 +1609,26 @@
             el.textContent = `最後更新：${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
         }
 
+        function setCloudSyncStatus(status, customText) {
+            const badge = document.getElementById('cloudSyncBadge');
+            const dot = document.getElementById('cloudSyncDot');
+            const label = document.getElementById('cloudSyncLabel');
+            if (!badge || !dot || !label) return;
+            if (status === 'syncing') {
+                badge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/20 text-sky-300 border border-sky-400/30';
+                dot.className = 'w-1.5 h-1.5 rounded-full bg-sky-400 animate-ping';
+                label.textContent = customText || '雲端同步中...';
+            } else if (status === 'error') {
+                badge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/20 text-rose-300 border border-rose-400/40';
+                dot.className = 'w-1.5 h-1.5 rounded-full bg-rose-400';
+                label.textContent = customText || '雲端寫入受阻（請檢查 GAS 權限）';
+            } else {
+                badge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30';
+                dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse';
+                label.textContent = customText || '已與雲端同步';
+            }
+        }
+
         function buildSharedCloudPayload() {
             return {
                 action: 'save',
@@ -1631,37 +1651,36 @@
                 return;
             }
             isCloudPushing = true;
+            setCloudSyncStatus('syncing', '正在寫入雲端...');
             try {
                 const payloadObj = buildSharedCloudPayload();
                 const payloadStr = JSON.stringify(payloadObj);
                 lastCloudSnapshotHash = payloadStr;
 
-                // 通道 1：標準 Form 表單格式（相容所有手機/平板瀏覽器與 GAS e.parameter.payload）
-                const formBody = new URLSearchParams();
-                formBody.append('action', 'save');
-                formBody.append('payload', payloadStr);
-                formBody.append('data', payloadStr);
-
-                await fetch(CLOUD_SYNC_URL, {
+                // 使用標準 CORS 可讀取回應的 POST（text/plain 不觸發預檢 OPTIONS，GAS 可直接接收並回傳 JSON 結果）
+                const res = await fetch(CLOUD_SYNC_URL, {
                     method: 'POST',
-                    mode: 'no-cors',
-                    keepalive: true,
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-                    body: formBody.toString()
-                });
-
-                // 通道 2：純 JSON 字串（相容直接解析 e.postData.contents 的 GAS 腳本）
-                await fetch(CLOUD_SYNC_URL, {
-                    method: 'POST',
-                    mode: 'no-cors',
-                    keepalive: true,
+                    redirect: 'follow',
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                     body: payloadStr
                 });
 
-                refreshLastSyncTimeDisplay();
+                const resText = await res.text();
+                let resJson = null;
+                try {
+                    resJson = JSON.parse(resText);
+                } catch (e) {}
+
+                if (res.ok && (!resJson || resJson.ok !== false)) {
+                    setCloudSyncStatus('ok', '已與雲端同步');
+                    refreshLastSyncTimeDisplay();
+                } else {
+                    throw new Error((resJson && resJson.error) || 'GAS 回傳異常');
+                }
             } catch (e) {
-                console.warn('背景上傳 Google 雲端試算表失敗', e);
+                console.warn('上傳 Google 雲端試算表失敗：', e);
+                setCloudSyncStatus('error', '雲端寫入失敗（請確認 GAS 部署為所有人）');
+                showToast('⚠️ 雲端寫入未成功，手機平板將無法同步！請確認 GAS 權限設為「所有人」', 'error');
             } finally {
                 isCloudPushing = false;
                 if (window.__pendingCloudPush) {
