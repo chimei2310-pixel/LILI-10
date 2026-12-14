@@ -1537,6 +1537,70 @@
         let localDirtyUntil = 0;
         let localUpdatedAt = 0;
 
+        // 將班表壓縮為精簡格式再上傳，避免超過 Google 試算表單一儲存格 50,000 字元上限導致寫入失敗
+        function compactSchedulesForCloud(schedulesObj) {
+            const out = {};
+            Object.keys(schedulesObj || {}).forEach(ymKey => {
+                out[ymKey] = {};
+                const mData = schedulesObj[ymKey] || {};
+                Object.keys(mData).forEach(staffId => {
+                    out[ymKey][staffId] = {};
+                    const row = mData[staffId] || {};
+                    Object.keys(row).forEach(dayKey => {
+                        const c = row[dayKey];
+                        if (!c) return;
+                        const hasExtras = !!(c.overtime || c.temp || (c.addHours > 0) || (c.borrowHours > 0) || (c.annualBorrowHours > 0) || (c.note && c.note.trim()));
+                        if (!hasExtras) {
+                            if (c.shift) out[ymKey][staffId][dayKey] = c.shift;
+                        } else {
+                            const mini = { s: c.shift || '' };
+                            if (c.overtime) mini.o = 1;
+                            if (c.temp) mini.t = 1;
+                            if (c.addHours > 0) mini.a = c.addHours;
+                            if (c.borrowHours > 0) mini.b = c.borrowHours;
+                            if (c.annualBorrowHours > 0) mini.v = c.annualBorrowHours;
+                            if (c.note && c.note.trim()) mini.n = c.note.trim();
+                            out[ymKey][staffId][dayKey] = mini;
+                        }
+                    });
+                });
+            });
+            return out;
+        }
+
+        // 還原雲端精簡格式為完整儲存格物件
+        function expandSchedulesFromCloud(rawSchedules) {
+            const out = {};
+            Object.keys(rawSchedules || {}).forEach(ymKey => {
+                out[ymKey] = {};
+                const mData = rawSchedules[ymKey] || {};
+                Object.keys(mData).forEach(staffId => {
+                    out[ymKey][staffId] = {};
+                    const row = mData[staffId] || {};
+                    Object.keys(row).forEach(dayKey => {
+                        const val = row[dayKey];
+                        if (typeof val === 'string') {
+                            out[ymKey][staffId][dayKey] = {
+                                shift: val, overtime: false, temp: false,
+                                addHours: 0, borrowHours: 0, annualBorrowHours: 0, note: ''
+                            };
+                        } else if (val && typeof val === 'object') {
+                            out[ymKey][staffId][dayKey] = {
+                                shift: val.shift !== undefined ? val.shift : (val.s || ''),
+                                overtime: !!(val.overtime || val.o),
+                                temp: !!(val.temp || val.t),
+                                addHours: Number(val.addHours || val.a || 0),
+                                borrowHours: Number(val.borrowHours || val.b || 0),
+                                annualBorrowHours: Number(val.annualBorrowHours || val.v || 0),
+                                note: val.note !== undefined ? val.note : (val.n || '')
+                            };
+                        }
+                    });
+                });
+            });
+            return out;
+        }
+
         function refreshLastSyncTimeDisplay() {
             const el = document.getElementById('lastSyncTimeText');
             if (!el) return;
@@ -1547,28 +1611,29 @@
 
         function buildSharedCloudPayload() {
             return {
+                action: 'save',
                 updatedAt: localUpdatedAt || Date.now(),
                 defaultYear: state.defaultYear,
                 defaultMonth: state.defaultMonth,
                 staff: state.staff,
                 shiftDefs: state.shiftDefs,
                 holidays: state.holidays,
-                schedules: state.schedules,
+                schedules: compactSchedulesForCloud(state.schedules),
                 hrConfirmed: state.hrConfirmed,
-                logs: state.logs
+                logs: (state.logs || []).slice(0, 150)
             };
         }
 
         async function pushStateToCloud() {
             if (!CLOUD_SYNC_URL) return;
-            // 若前一次正在上傳，標記需補傳一次最新狀態，確保最後一次修改（如暫排藍底）100% 送達雲端
             if (isCloudPushing) {
                 window.__pendingCloudPush = true;
                 return;
             }
             isCloudPushing = true;
             try {
-                const payloadStr = JSON.stringify(buildSharedCloudPayload());
+                const payloadObj = buildSharedCloudPayload();
+                const payloadStr = JSON.stringify(payloadObj);
                 lastCloudSnapshotHash = payloadStr;
                 await fetch(CLOUD_SYNC_URL, {
                     method: 'POST',
@@ -1592,7 +1657,6 @@
         async function pullStateFromCloud(options = {}) {
             const { silent = true, isInitial = false } = options;
             if (!CLOUD_SYNC_URL || isCloudPulling || isCloudPushing) return false;
-            // 本機剛儲存異動後的 15 秒保護期內，禁止背景輪詢拿尚未寫完的舊雲端資料覆蓋畫面
             if (!isInitial && silent && Date.now() < localDirtyUntil) {
                 return false;
             }
@@ -1604,11 +1668,12 @@
                     if (json.hasData && json.data && typeof json.data === 'object') {
                         const d = json.data;
                         const remoteUpdatedAt = Number(d.updatedAt || 0);
-                        // 若雲端資料時間戳記比本機剛存的版本還舊，跳過覆蓋並補推最新本機資料
-                        if (!isInitial && remoteUpdatedAt > 0 && localUpdatedAt > 0 && remoteUpdatedAt < localUpdatedAt) {
+                        // 若雲端資料時間戳記比本機剛存的版本還舊（代表雲端先前沒寫入成功），不覆蓋本機並立即補推最新資料！
+                        if (localUpdatedAt > 0 && remoteUpdatedAt < localUpdatedAt) {
                             isCloudPulling = false;
                             await pushStateToCloud();
-                            return false;
+                            if (!silent) showToast('已將本機最新班表補傳至雲端試算表');
+                            return true;
                         }
                         const incomingStr = JSON.stringify(d);
                         if (incomingStr !== lastCloudSnapshotHash) {
@@ -1619,7 +1684,6 @@
                             if (typeof d.defaultYear === 'number') state.defaultYear = d.defaultYear;
                             if (typeof d.defaultMonth === 'number') state.defaultMonth = d.defaultMonth;
 
-                            // 自動校準並修復全組 19 人名單（消滅 undefined 並補齊 id/position/staffNo）
                             const staffFix = normalizeAndRepairStaffList(d.staff);
                             state.staff = staffFix.list;
                             if (staffFix.repaired) needRepairCloud = true;
@@ -1630,17 +1694,18 @@
 
                             if (d.holidays && typeof d.holidays === 'object') state.holidays = d.holidays;
 
-                            // 依標準人員 ID 救回各月份班表資料，若 2027-1 基準班表為空則自動還原
+                            const expandedIncoming = expandSchedulesFromCloud(
+                                (d.schedules && typeof d.schedules === 'object') ? d.schedules : {}
+                            );
                             const mergedRawSchedules = isInitial
-                                ? { ...state.schedules, ...(d.schedules && typeof d.schedules === 'object' ? d.schedules : {}) }
-                                : (d.schedules && typeof d.schedules === 'object' ? d.schedules : state.schedules);
+                                ? { ...state.schedules, ...expandedIncoming }
+                                : (Object.keys(expandedIncoming).length > 0 ? expandedIncoming : state.schedules);
                             const schedFix = repairAllSchedulesByStaff(mergedRawSchedules, state.staff);
                             state.schedules = schedFix.schedules;
                             if (schedFix.repaired) needRepairCloud = true;
 
                             if (d.hrConfirmed && typeof d.hrConfirmed === 'object') state.hrConfirmed = d.hrConfirmed;
 
-                            // 智慧合併並修復異動紀錄，防止雲端舊欄位格式導致提醒與紀錄消失
                             const logsFix = mergeAuditLogs(state.logs, Array.isArray(d.logs) ? d.logs : [], state.staff);
                             state.logs = logsFix.list;
                             if (logsFix.changed) needRepairCloud = true;
@@ -1651,7 +1716,10 @@
                             }
 
                             try {
-                                localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+                                localStorage.setItem(STORAGE_KEY, JSON.stringify({
+                                    ...state,
+                                    __localUpdatedAt: localUpdatedAt
+                                }));
                             } catch (err) {}
 
                             if (isInitial) {
@@ -1699,9 +1767,12 @@
             try {
                 if (!skipCloudPush) {
                     localUpdatedAt = Date.now();
-                    localDirtyUntil = localUpdatedAt + 15000;
+                    localDirtyUntil = localUpdatedAt + 20000;
                 }
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+                localStorage.setItem(STORAGE_KEY, JSON.stringify({
+                    ...state,
+                    __localUpdatedAt: localUpdatedAt
+                }));
                 refreshLastSyncTimeDisplay();
             } catch (e) {
                 console.warn('儲存狀態失敗', e);
@@ -1717,6 +1788,9 @@
                 if (raw) {
                     const saved = JSON.parse(raw);
                     if (saved && typeof saved === 'object') {
+                        if (saved.__localUpdatedAt) {
+                            localUpdatedAt = Number(saved.__localUpdatedAt) || 0;
+                        }
                         state = { ...state, ...saved };
                     }
                 }
