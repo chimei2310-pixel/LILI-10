@@ -1635,6 +1635,22 @@
                 const payloadObj = buildSharedCloudPayload();
                 const payloadStr = JSON.stringify(payloadObj);
                 lastCloudSnapshotHash = payloadStr;
+
+                // 通道 1：標準 Form 表單格式（相容所有手機/平板瀏覽器與 GAS e.parameter.payload）
+                const formBody = new URLSearchParams();
+                formBody.append('action', 'save');
+                formBody.append('payload', payloadStr);
+                formBody.append('data', payloadStr);
+
+                await fetch(CLOUD_SYNC_URL, {
+                    method: 'POST',
+                    mode: 'no-cors',
+                    keepalive: true,
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                    body: formBody.toString()
+                });
+
+                // 通道 2：純 JSON 字串（相容直接解析 e.postData.contents 的 GAS 腳本）
                 await fetch(CLOUD_SYNC_URL, {
                     method: 'POST',
                     mode: 'no-cors',
@@ -1642,6 +1658,7 @@
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                     body: payloadStr
                 });
+
                 refreshLastSyncTimeDisplay();
             } catch (e) {
                 console.warn('背景上傳 Google 雲端試算表失敗', e);
@@ -1662,14 +1679,25 @@
             }
             isCloudPulling = true;
             try {
-                const res = await fetch(`${CLOUD_SYNC_URL}?t=${Date.now()}`, { cache: 'no-store' });
-                const json = await res.json();
-                if (json && json.ok) {
-                    if (json.hasData && json.data && typeof json.data === 'object') {
-                        const d = json.data;
+                const res = await fetch(`${CLOUD_SYNC_URL}?action=load&t=${Date.now()}`, {
+                    method: 'GET',
+                    cache: 'no-store',
+                    redirect: 'follow'
+                });
+                const text = await res.text();
+                let json = null;
+                try {
+                    json = JSON.parse(text);
+                } catch (parseErr) {
+                    console.warn('雲端回傳非 JSON 格式：', text.slice(0, 120));
+                }
+                if (json && (json.ok || json.schedules || json.staff)) {
+                    const d = (json.data && typeof json.data === 'object') ? json.data : json;
+                    const hasValidCloudData = !!(json.hasData || d.schedules || d.staff || d.logs);
+                    if (hasValidCloudData && d && typeof d === 'object') {
                         const remoteUpdatedAt = Number(d.updatedAt || 0);
-                        // 若雲端資料時間戳記比本機剛存的版本還舊（代表雲端先前沒寫入成功），不覆蓋本機並立即補推最新資料！
-                        if (localUpdatedAt > 0 && remoteUpdatedAt < localUpdatedAt) {
+                        // 若雲端資料時間戳記比本機剛存的版本還舊，不覆蓋本機並立即補推最新資料
+                        if (localUpdatedAt > 0 && remoteUpdatedAt > 0 && remoteUpdatedAt < localUpdatedAt) {
                             isCloudPulling = false;
                             await pushStateToCloud();
                             if (!silent) showToast('已將本機最新班表補傳至雲端試算表');
