@@ -1284,7 +1284,7 @@
                     usedBaseIds.add(matchedBase.id);
                     const mergedItem = {
                         id: matchedBase.id,
-                        staffNo: rawNo || matchedBase.staffNo,
+                        staffNo: matchedBase.staffNo,
                         name: matchedBase.name,
                         fullName: item.fullName || matchedBase.fullName,
                         position: (item.position && item.position !== 'undefined') ? item.position : matchedBase.position,
@@ -1294,7 +1294,8 @@
                         item.id !== matchedBase.id ||
                         !item.position ||
                         item.position === 'undefined' ||
-                        !item.staffNo
+                        !item.staffNo ||
+                        rawNo !== matchedBase.staffNo
                     ) {
                         repaired = true;
                     }
@@ -2125,7 +2126,11 @@
         }
 
         function loginWithStaffId() {
-            const raw = document.getElementById('staffIdInput').value.trim().toUpperCase();
+            const rawInput = document.getElementById('staffIdInput').value || '';
+            const raw = rawInput
+                .replace(/[\uFF01-\uFF5E]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+                .replace(/\s+/g, '')
+                .toUpperCase();
             const errEl = document.getElementById('loginErrorMsg');
             if (!raw) {
                 errEl.textContent = '請輸入您的人事號';
