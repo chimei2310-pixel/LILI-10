@@ -1028,27 +1028,15 @@
                 <button type="button" onclick="closeModal('monthlyHrTrackingModal')" class="text-teal-200 hover:text-white p-1">✕</button>
             </div>
             <div id="monthlyHrTrackingList" class="p-4 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs"></div>
-        </div>
-    </div>
-
-    <!-- ==================== 彈窗 11：登入時待確認筆數主動提醒視窗 ==================== -->
-    <div id="loginPendingAlertModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
-        <div class="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden animate-modal">
-            <div id="loginPendingAlertHeader" class="bg-[#d97706] px-5 py-4 text-white flex items-center justify-between">
-                <div class="flex items-center gap-2.5">
-                    <span class="text-xl">🔔</span>
-                    <h3 id="loginPendingAlertTitle" class="font-black text-base">行政排班系統改班待確認提醒</h3>
-                </div>
-                <button type="button" onclick="closeModal('loginPendingAlertModal')" class="text-white/80 hover:text-white p-1">✕</button>
-            </div>
-            <div class="p-5 space-y-4 text-xs">
-                <div id="loginPendingAlertBody" class="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-slate-800 font-bold leading-relaxed space-y-2"></div>
-                <div class="flex items-center justify-end gap-2">
-                    <button type="button" onclick="closeModal('loginPendingAlertModal')"
-                        class="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold">稍後處理</button>
-                    <button type="button" onclick="closeModal('loginPendingAlertModal'); openLogsModal();"
-                        class="px-4 py-2 rounded-xl bg-[#d97706] hover:bg-amber-700 text-white font-extrabold shadow">立即前往異動紀錄確認</button>
-                </div>
+            <div class="px-4 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2 shrink-0">
+                <button type="button" onclick="clearAllAuditLogsFromTracking()"
+                    class="px-3.5 py-1.5 rounded-xl bg-[#fef2f2] hover:bg-rose-100 border border-rose-300 text-rose-700 font-extrabold text-xs inline-flex items-center gap-1 transition">
+                    <span>🧹 一鍵清除全部測試異動紀錄</span>
+                </button>
+                <button type="button" onclick="closeModal('monthlyHrTrackingModal')"
+                    class="px-3.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-extrabold text-xs transition">
+                    關閉
+                </button>
             </div>
         </div>
     </div>
@@ -2555,13 +2543,22 @@
             openModal('monthlyHrTrackingModal');
         }
 
-        // ==================== 主排班表渲染 ====================
-        function onMainYearMonthChange() {
-            state.year = parseInt(document.getElementById('mainYearSelect').value, 10);
-            state.month = parseInt(document.getElementById('mainMonthSelect').value, 10);
-            saveState(true);
+        function clearAllAuditLogsFromTracking() {
+            if (!isSupervisor()) return;
+            const ymKey = `${state.year}-${state.month}`;
+            state.logs = [];
+            // 同步重設當月 19 位同仁的行政排班核對進度為「尚未確認」
+            if (!state.hrConfirmed) state.hrConfirmed = {};
+            state.hrConfirmed[ymKey] = {};
+            saveState();
             updateAuthUI();
-            renderMainSchedule();
+            // 立即重新渲染目前開啟中的核對進度清單與異動紀錄表
+            openMonthlyHrTrackingModal();
+            const logsModal = document.getElementById('logsModal');
+            if (logsModal && !logsModal.classList.contains('hidden')) {
+                renderLogsTable();
+            }
+            showToast(`已清除測試異動紀錄，並將 ${state.year}年${state.month}月 全組 19 人核對進度重設為「尚未確認」`);
         }
 
         function initializeBlankMonthGrid() {
@@ -2916,6 +2913,19 @@
             if (annualBorrowHours > 0) noteTags.push(`特休借休 V-${annualBorrowHours}`);
             if (reasonText) noteTags.push(reasonText);
 
+            // 記錄原本有哪些狀態備註被清除，方便異動紀錄清楚呈現
+            const prevNoteTags = [];
+            if (prevCell.overtime) prevNoteTags.push('加班（黃底）');
+            if (prevCell.temp) prevNoteTags.push('暫排（藍底）');
+            if ((parseFloat(prevCell.addHours) || 0) > 0) prevNoteTags.push(`加時數 +${parseFloat(prevCell.addHours)}hr`);
+            if ((parseFloat(prevCell.borrowHours) || 0) > 0) prevNoteTags.push(`借休時數 -${parseFloat(prevCell.borrowHours)}hr`);
+            if ((parseFloat(prevCell.annualBorrowHours) || 0) > 0) prevNoteTags.push(`特休借休 V-${parseFloat(prevCell.annualBorrowHours)}`);
+            if (prevCell.note && String(prevCell.note).trim()) prevNoteTags.push(String(prevCell.note).trim());
+
+            const clearedDetailText = prevNoteTags.length > 0
+                ? `${prevNoteTags.join('、')}（全部清除）`
+                : '無特殊備註（全部清除）';
+
             // 判斷是否僅異動 5 項班別狀態備註（班別本身未變更且無雙向調班）
             const isShiftChanged = (oldShift !== newShift) || !!partnerId;
             latestCreatedLogIds = [];
@@ -3001,7 +3011,7 @@
                     targetName: personPureName,
                     oldShift: oldShift || '空白',
                     newShift: newShift || '空白',
-                    detail: prefix + (noteTags.length ? noteTags.join('、') : '無特殊備註（全部清除）'),
+                    detail: prefix + (noteTags.length ? noteTags.join('、') : clearedDetailText),
                     requireHrConfirm: isShiftChanged,
                     hrStatus: isShiftChanged ? 'pending' : 'note_done',
                     hrConfirmedBy: isShiftChanged ? '' : simpleActor,
