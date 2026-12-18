@@ -1526,4 +1526,2681 @@
             shiftDefs: DEFAULT_SHIFT_DEFINITIONS.map(d => ({ ...d })),
             holidays: { ...DEFAULT_SPECIAL_HOLIDAYS },
             schedules: {
-                '2027-1':
+                '2027-1': buildInitialJan2027Schedule()
+            },
+            hrConfirmed: {},
+            logs: []
+        };
+
+        let editingContext = null;
+        let editingHolidayContext = null;
+        let latestCreatedLogIds = [];
+        let lookupYear = 2027;
+        let lookupMonth = 1;
+        let lookupSelectedDay = 1;
+        let lookupFilter = 'all';
+        let parsedExcelImportData = null;
+        let logsQuickRange = 'all';
+        let isCloudPulling = false;
+        let isCloudPushing = false;
+        let lastCloudSnapshotHash = '';
+        let localDirtyUntil = 0;
+        let localUpdatedAt = 0;
+
+        // 將班表壓縮為精簡格式再上傳，避免超過 Google 試算表單一儲存格 50,000 字元上限導致寫入失敗
+        function compactSchedulesForCloud(schedulesObj) {
+            const out = {};
+            Object.keys(schedulesObj || {}).forEach(ymKey => {
+                out[ymKey] = {};
+                const mData = schedulesObj[ymKey] || {};
+                Object.keys(mData).forEach(staffId => {
+                    out[ymKey][staffId] = {};
+                    const row = mData[staffId] || {};
+                    Object.keys(row).forEach(dayKey => {
+                        const c = row[dayKey];
+                        if (!c) return;
+                        const hasExtras = !!(c.overtime || c.temp || (c.addHours > 0) || (c.borrowHours > 0) || (c.annualBorrowHours > 0) || (c.note && c.note.trim()));
+                        if (!hasExtras) {
+                            if (c.shift) out[ymKey][staffId][dayKey] = c.shift;
+                        } else {
+                            const mini = { s: c.shift || '' };
+                            if (c.overtime) mini.o = 1;
+                            if (c.temp) mini.t = 1;
+                            if (c.addHours > 0) mini.a = c.addHours;
+                            if (c.borrowHours > 0) mini.b = c.borrowHours;
+                            if (c.annualBorrowHours > 0) mini.v = c.annualBorrowHours;
+                            if (c.note && c.note.trim()) mini.n = c.note.trim();
+                            out[ymKey][staffId][dayKey] = mini;
+                        }
+                    });
+                });
+            });
+            return out;
+        }
+
+        // 還原雲端精簡格式為完整儲存格物件
+        function expandSchedulesFromCloud(rawSchedules) {
+            const out = {};
+            Object.keys(rawSchedules || {}).forEach(ymKey => {
+                out[ymKey] = {};
+                const mData = rawSchedules[ymKey] || {};
+                Object.keys(mData).forEach(staffId => {
+                    out[ymKey][staffId] = {};
+                    const row = mData[staffId] || {};
+                    Object.keys(row).forEach(dayKey => {
+                        const val = row[dayKey];
+                        if (typeof val === 'string') {
+                            out[ymKey][staffId][dayKey] = {
+                                shift: val, overtime: false, temp: false,
+                                addHours: 0, borrowHours: 0, annualBorrowHours: 0, note: ''
+                            };
+                        } else if (val && typeof val === 'object') {
+                            out[ymKey][staffId][dayKey] = {
+                                shift: val.shift !== undefined ? val.shift : (val.s || ''),
+                                overtime: !!(val.overtime || val.o),
+                                temp: !!(val.temp || val.t),
+                                addHours: Number(val.addHours || val.a || 0),
+                                borrowHours: Number(val.borrowHours || val.b || 0),
+                                annualBorrowHours: Number(val.annualBorrowHours || val.v || 0),
+                                note: val.note !== undefined ? val.note : (val.n || '')
+                            };
+                        }
+                    });
+                });
+            });
+            return out;
+        }
+
+        function refreshLastSyncTimeDisplay() {
+            const el = document.getElementById('lastSyncTimeText');
+            if (!el) return;
+            const now = new Date();
+            const pad = n => String(n).padStart(2, '0');
+            el.textContent = `最後更新：${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+        }
+
+        function setCloudSyncStatus(status, customText) {
+            const badge = document.getElementById('cloudSyncBadge');
+            const dot = document.getElementById('cloudSyncDot');
+            const label = document.getElementById('cloudSyncLabel');
+            if (!badge || !dot || !label) return;
+            if (status === 'syncing') {
+                badge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/20 text-sky-300 border border-sky-400/30';
+                dot.className = 'w-1.5 h-1.5 rounded-full bg-sky-400 animate-ping';
+                label.textContent = customText || '雲端同步中...';
+            } else if (status === 'error') {
+                badge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/20 text-rose-300 border border-rose-400/40';
+                dot.className = 'w-1.5 h-1.5 rounded-full bg-rose-400';
+                label.textContent = customText || '雲端寫入受阻（請檢查 GAS 權限）';
+            } else {
+                badge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30';
+                dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse';
+                label.textContent = customText || '已與雲端同步';
+            }
+        }
+
+        function buildSharedCloudPayload() {
+            return {
+                action: 'save',
+                updatedAt: localUpdatedAt || Date.now(),
+                defaultYear: state.defaultYear,
+                defaultMonth: state.defaultMonth,
+                staff: state.staff,
+                shiftDefs: state.shiftDefs,
+                holidays: state.holidays,
+                schedules: compactSchedulesForCloud(state.schedules),
+                hrConfirmed: state.hrConfirmed,
+                logs: (state.logs || []).slice(0, 150)
+            };
+        }
+
+        async function pushStateToCloud() {
+            if (!CLOUD_SYNC_URL) return;
+            if (isCloudPushing) {
+                window.__pendingCloudPush = true;
+                return;
+            }
+            isCloudPushing = true;
+            setCloudSyncStatus('syncing', '正在寫入雲端...');
+            try {
+                const payloadObj = buildSharedCloudPayload();
+                const payloadStr = JSON.stringify(payloadObj);
+                lastCloudSnapshotHash = payloadStr;
+
+                // 使用標準 CORS 可讀取回應的 POST（text/plain 不觸發預檢 OPTIONS，GAS 可直接接收並回傳 JSON 結果）
+                const res = await fetch(CLOUD_SYNC_URL, {
+                    method: 'POST',
+                    redirect: 'follow',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: payloadStr
+                });
+
+                const resText = await res.text();
+                let resJson = null;
+                try {
+                    resJson = JSON.parse(resText);
+                } catch (e) {}
+
+                if (res.ok && (!resJson || resJson.ok !== false)) {
+                    setCloudSyncStatus('ok', '已與雲端同步');
+                    refreshLastSyncTimeDisplay();
+                } else {
+                    throw new Error((resJson && resJson.error) || 'GAS 回傳異常');
+                }
+            } catch (e) {
+                console.warn('上傳 Google 雲端試算表失敗：', e);
+                setCloudSyncStatus('error', '雲端寫入失敗（請確認 GAS 部署為所有人）');
+                showToast('⚠️ 雲端寫入未成功，手機平板將無法同步！請確認 GAS 權限設為「所有人」', 'error');
+            } finally {
+                isCloudPushing = false;
+                if (window.__pendingCloudPush) {
+                    window.__pendingCloudPush = false;
+                    pushStateToCloud();
+                }
+            }
+        }
+
+        async function pullStateFromCloud(options = {}) {
+            const { silent = true, isInitial = false } = options;
+            if (!CLOUD_SYNC_URL || isCloudPulling || isCloudPushing) return false;
+            if (!isInitial && silent && Date.now() < localDirtyUntil) {
+                return false;
+            }
+            isCloudPulling = true;
+            try {
+                const res = await fetch(`${CLOUD_SYNC_URL}?action=load&t=${Date.now()}`, {
+                    method: 'GET',
+                    cache: 'no-store',
+                    redirect: 'follow'
+                });
+                const text = await res.text();
+                let json = null;
+                try {
+                    json = JSON.parse(text);
+                } catch (parseErr) {
+                    console.warn('雲端回傳非 JSON 格式：', text.slice(0, 120));
+                }
+                if (json && (json.ok || json.schedules || json.staff)) {
+                    const d = (json.data && typeof json.data === 'object') ? json.data : json;
+                    const hasValidCloudData = !!(json.hasData || d.schedules || d.staff || d.logs);
+                    if (hasValidCloudData && d && typeof d === 'object') {
+                        const remoteUpdatedAt = Number(d.updatedAt || 0);
+                        // 若雲端資料時間戳記比本機剛存的版本還舊，不覆蓋本機並立即補推最新資料
+                        if (localUpdatedAt > 0 && remoteUpdatedAt > 0 && remoteUpdatedAt < localUpdatedAt) {
+                            isCloudPulling = false;
+                            await pushStateToCloud();
+                            if (!silent) showToast('已將本機最新班表補傳至雲端試算表');
+                            return true;
+                        }
+                        const incomingStr = JSON.stringify(d);
+                        if (incomingStr !== lastCloudSnapshotHash) {
+                            lastCloudSnapshotHash = incomingStr;
+                            if (remoteUpdatedAt > localUpdatedAt) localUpdatedAt = remoteUpdatedAt;
+                            let needRepairCloud = false;
+
+                            if (typeof d.defaultYear === 'number') state.defaultYear = d.defaultYear;
+                            if (typeof d.defaultMonth === 'number') state.defaultMonth = d.defaultMonth;
+
+                            const staffFix = normalizeAndRepairStaffList(d.staff);
+                            state.staff = staffFix.list;
+                            if (staffFix.repaired) needRepairCloud = true;
+
+                            const shiftDefFix = normalizeAndRepairShiftDefs(d.shiftDefs);
+                            state.shiftDefs = shiftDefFix.list;
+                            if (shiftDefFix.repaired) needRepairCloud = true;
+
+                            if (d.holidays && typeof d.holidays === 'object') state.holidays = d.holidays;
+
+                            const expandedIncoming = expandSchedulesFromCloud(
+                                (d.schedules && typeof d.schedules === 'object') ? d.schedules : {}
+                            );
+                            const mergedRawSchedules = isInitial
+                                ? { ...state.schedules, ...expandedIncoming }
+                                : (Object.keys(expandedIncoming).length > 0 ? expandedIncoming : state.schedules);
+                            const schedFix = repairAllSchedulesByStaff(mergedRawSchedules, state.staff);
+                            state.schedules = schedFix.schedules;
+                            if (schedFix.repaired) needRepairCloud = true;
+
+                            if (d.hrConfirmed && typeof d.hrConfirmed === 'object') state.hrConfirmed = d.hrConfirmed;
+
+                            const logsFix = mergeAuditLogs(state.logs, Array.isArray(d.logs) ? d.logs : [], state.staff);
+                            state.logs = logsFix.list;
+                            if (logsFix.changed) needRepairCloud = true;
+
+                            if (state.currentUser) {
+                                const refreshedUser = state.staff.find(s => s.id === state.currentUser.id || String(s.staffNo).toUpperCase() === String(state.currentUser.staffNo).toUpperCase());
+                                if (refreshedUser) state.currentUser = refreshedUser;
+                            }
+
+                            try {
+                                localStorage.setItem(STORAGE_KEY, JSON.stringify({
+                                    ...state,
+                                    __localUpdatedAt: localUpdatedAt
+                                }));
+                            } catch (err) {}
+
+                            if (isInitial) {
+                                state.year = state.defaultYear || 2027;
+                                state.month = state.defaultMonth || 1;
+                                const ySel = document.getElementById('mainYearSelect');
+                                const mSel = document.getElementById('mainMonthSelect');
+                                if (ySel) ySel.value = String(state.year);
+                                if (mSel) mSel.value = String(state.month);
+                            }
+
+                            updateAuthUI();
+                            renderMainSchedule();
+                            if (isInitial && state.currentUser) {
+                                checkAndShowLoginPendingModal();
+                            }
+                            const logsModal = document.getElementById('logsModal');
+                            if (logsModal && !logsModal.classList.contains('hidden')) {
+                                renderLogsTable();
+                            }
+
+                            if (needRepairCloud) {
+                                isCloudPulling = false;
+                                await pushStateToCloud();
+                            }
+                        }
+                    } else if (isInitial) {
+                        isCloudPulling = false;
+                        await pushStateToCloud();
+                    }
+                    refreshLastSyncTimeDisplay();
+                    if (!silent) showToast('雲端班表資料已同步完成');
+                    return true;
+                }
+            } catch (e) {
+                console.warn('讀取 Google 雲端試算表失敗', e);
+                if (!silent) showToast('雲端連線稍慢，目前顯示本機最新資料', 'warning');
+            } finally {
+                isCloudPulling = false;
+            }
+            return false;
+        }
+
+        function saveState(skipCloudPush = false) {
+            try {
+                if (!skipCloudPush) {
+                    localUpdatedAt = Date.now();
+                    localDirtyUntil = localUpdatedAt + 20000;
+                }
+                localStorage.setItem(STORAGE_KEY, JSON.stringify({
+                    ...state,
+                    __localUpdatedAt: localUpdatedAt
+                }));
+                refreshLastSyncTimeDisplay();
+            } catch (e) {
+                console.warn('儲存狀態失敗', e);
+            }
+            if (!skipCloudPush) {
+                pushStateToCloud();
+            }
+        }
+
+        function loadState() {
+            try {
+                const raw = localStorage.getItem(STORAGE_KEY);
+                if (raw) {
+                    const saved = JSON.parse(raw);
+                    if (saved && typeof saved === 'object') {
+                        if (saved.__localUpdatedAt) {
+                            localUpdatedAt = Number(saved.__localUpdatedAt) || 0;
+                        }
+                        state = { ...state, ...saved };
+                    }
+                }
+            } catch (e) {
+                console.warn('讀取快取失敗，改用預設資料', e);
+            }
+
+            // 確保全組 19 人與三位保留主管名單完整存在
+            const baseStaff = buildInitialStaffRegistry();
+            if (!Array.isArray(state.staff) || state.staff.length === 0) {
+                state.staff = baseStaff;
+            } else {
+                baseStaff.forEach(bs => {
+                    const exists = state.staff.some(s => String(s.staffNo || '').trim().toUpperCase() === bs.staffNo);
+                    if (!exists) state.staff.push(bs);
+                });
+            }
+
+            if (!Array.isArray(state.shiftDefs) || state.shiftDefs.length === 0) {
+                state.shiftDefs = DEFAULT_SHIFT_DEFINITIONS.map(d => ({ ...d }));
+            }
+            // 確保全組 19 人與三位保留主管名單完整存在（消滅 undefined）
+            const staffFix = normalizeAndRepairStaffList(state.staff);
+            state.staff = staffFix.list;
+
+            const shiftDefFix = normalizeAndRepairShiftDefs(state.shiftDefs);
+            state.shiftDefs = shiftDefFix.list;
+
+            const schedFix = repairAllSchedulesByStaff(state.schedules, state.staff);
+            state.schedules = schedFix.schedules;
+
+            if (!state.holidays || typeof state.holidays !== 'object') {
+                state.holidays = { ...DEFAULT_SPECIAL_HOLIDAYS };
+            }
+            if (!state.hrConfirmed || typeof state.hrConfirmed !== 'object') {
+                state.hrConfirmed = {};
+            }
+            const logsFix = normalizeAndRepairLogs(Array.isArray(state.logs) ? state.logs : [], state.staff);
+            state.logs = logsFix.list;
+        }
+
+        // ==================== 核心工具與日期統計計算函式 ====================
+        function isSupervisor() {
+            if (!state.currentUser) return false;
+            const no = String(state.currentUser.staffNo || '').trim().toUpperCase();
+            return RESERVED_SUPERVISOR_NOS.has(no) || state.currentUser.role === 'supervisor';
+        }
+
+        function getDaysInMonth(year, month) {
+            return new Date(year, month, 0).getDate();
+        }
+
+        function getWeekdayIndex(year, month, day) {
+            return new Date(year, month - 1, day).getDay();
+        }
+
+        const WEEKDAY_LABELS = ['日', '一', '二', '三', '四', '五', '六'];
+        function getWeekdayLabel(year, month, day) {
+            return WEEKDAY_LABELS[getWeekdayIndex(year, month, day)] || '';
+        }
+
+        function getShiftDef(code) {
+            const clean = String(code || '').trim();
+            if (!clean) return null;
+            return (state.shiftDefs || []).find(d => d.code === clean) || null;
+        }
+
+        function isHalfDayShift(code) {
+            const clean = String(code || '').trim();
+            if (!clean) return false;
+            if (HALF_DAY_SHIFT_CODES.has(clean)) return true;
+            const def = getShiftDef(clean);
+            return !!(def && def.category === 'half');
+        }
+
+        function isEveningShift(code) {
+            const clean = String(code || '').trim();
+            if (!clean) return false;
+            const def = getShiftDef(clean);
+            if (def) return def.category === 'evening';
+            return ['S2', 'E6', 'E△', 'E▲'].includes(clean);
+        }
+
+        function isNightShift(code) {
+            const clean = String(code || '').trim();
+            if (!clean) return false;
+            const def = getShiftDef(clean);
+            if (def) return def.category === 'night';
+            return clean === 'N';
+        }
+
+        function isLeaveCode(code) {
+            const clean = String(code || '').trim();
+            if (!clean) return true;
+            if (COUNTED_LEAVE_CODES.has(clean) || EXCLUDED_LEAVE_CODES.has(clean)) return true;
+            const def = getShiftDef(clean);
+            return !!(def && (def.category === 'leave_count' || def.category === 'leave_exclude'));
+        }
+
+        function getShiftTextClass(code) {
+            const clean = String(code || '').trim();
+            if (!clean) return 'text-slate-400';
+            if (COUNTED_LEAVE_CODES.has(clean) || EXCLUDED_LEAVE_CODES.has(clean)) return 'shift-text-leave';
+            if (['S2', 'W7', 'E6', 'E△', 'E▲'].includes(clean)) return 'shift-text-evening';
+            if (clean === 'N') return 'shift-text-night';
+            const def = getShiftDef(clean);
+            if (def) {
+                if (def.category === 'leave_count' || def.category === 'leave_exclude') return 'shift-text-leave';
+                if (def.category === 'evening') return 'shift-text-evening';
+                if (def.category === 'night') return 'shift-text-night';
+                return 'shift-text-day';
+            }
+            return 'shift-text-day';
+        }
+
+        function ensureMonthScheduleLoaded(year, month) {
+            const ymKey = `${year}-${month}`;
+            if (!state.schedules[ymKey]) {
+                if (year === 2027 && month === 1) {
+                    state.schedules[ymKey] = buildInitialJan2027Schedule();
+                } else {
+                    state.schedules[ymKey] = {};
+                    state.staff.forEach(s => {
+                        state.schedules[ymKey][s.id] = {};
+                    });
+                }
+            }
+        }
+
+        function formatNumDisp(val) {
+            if (!val || val === 0) return '';
+            return Number.isInteger(val) ? String(val) : String(Number(val.toFixed(1)));
+        }
+
+        function getPersonMonthlyStats(person, monthData, days, year, month) {
+            const row = monthData[person.id] || {};
+            let satOff = 0;
+            let sunOff = 0;
+            let leaveTotal = 0;
+            let workTotal = 0;
+            let eveningTotal = 0;
+            let satNight = 0;
+            let sunNight = 0;
+
+            for (let d = 1; d <= days; d++) {
+                const sc = String(row[d]?.shift || '').trim();
+                if (!sc) continue;
+                const wdIdx = getWeekdayIndex(year, month, d);
+                const def = getShiftDef(sc);
+
+                if (isHalfDayShift(sc)) {
+                    workTotal += 0.5;
+                    leaveTotal += 0.5;
+                    if (wdIdx === 6) satOff += 0.5;
+                    if (wdIdx === 0) sunOff += 0.5;
+                    if (sc === 'W7') {
+                        eveningTotal += 0.5;
+                        if (wdIdx === 6) satNight += 0.5;
+                        if (wdIdx === 0) sunNight += 0.5;
+                    }
+                } else if (COUNTED_LEAVE_CODES.has(sc) || (def && def.category === 'leave_count')) {
+                    leaveTotal += 1;
+                    if (wdIdx === 6) satOff += 1;
+                    if (wdIdx === 0) sunOff += 1;
+                } else if (EXCLUDED_LEAVE_CODES.has(sc) || (def && def.category === 'leave_exclude')) {
+                    // 特休與長假／報備假不計入休假天數、休六天數、休日天數
+                } else {
+                    workTotal += 1;
+                    if (isEveningShift(sc)) {
+                        eveningTotal += 1;
+                        if (wdIdx === 6) satNight += 1;
+                        if (wdIdx === 0) sunNight += 1;
+                    }
+                }
+            }
+
+            return {
+                satOff,
+                sunOff,
+                leaveTotal,
+                workTotal,
+                eveningTotal,
+                satNight,
+                sunNight,
+                satOffDisp: formatNumDisp(satOff),
+                sunOffDisp: formatNumDisp(sunOff),
+                leaveDisp: formatNumDisp(leaveTotal),
+                workDisp: formatNumDisp(workTotal),
+                nightDisp: formatNumDisp(eveningTotal),
+                satNightDisp: formatNumDisp(satNight),
+                sunNightDisp: formatNumDisp(sunNight)
+            };
+        }
+
+        function formatNowTimestamp() {
+            const now = new Date();
+            const pad = n => String(n).padStart(2, '0');
+            return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+        }
+
+        function formatRocTimestamp() {
+            const now = new Date();
+            const pad = n => String(n).padStart(2, '0');
+            const rocYear = now.getFullYear() - 1911;
+            return `${rocYear}/${pad(now.getMonth() + 1)}/${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+        }
+
+        // 純姓名顯示輔助函式（移除組長、副組長、小組長、正-1、輪-2、服務台(正-3)、轉診-1 等職稱/班別前綴，並保留括號人事號若有的話）
+        function stripPositionPrefix(rawText) {
+            if (!rawText) return '';
+            let text = String(rawText).trim();
+            // 移除開頭的職稱或班別前綴（如「組長 」、「輪-2 」、「服務台(正-3) 」、「新增-20 」等）
+            text = text.replace(/^(?:組長|副組長|小組長|服務台\(正-\d+\)|轉診-\d+|正-\d+|輪-\d+|新增-\d+)\s+/g, '');
+            // 亦處理句中出現的「與 服務台(正-3) 林芬萍 互換」或「與 輪-2 李文雄 互換」
+            text = text.replace(/與\s+(?:組長|副組長|小組長|服務台\(正-\d+\)|轉診-\d+|正-\d+|輪-\d+|新增-\d+)\s+/g, '與 ');
+            return text;
+        }
+
+        function getStaffPureName(person) {
+            if (!person) return '';
+            return person.fullName || person.name || '';
+        }
+
+        function openModal(modalId) {
+            const el = document.getElementById(modalId);
+            if (el) el.classList.remove('hidden');
+        }
+
+        function closeModal(modalId) {
+            const el = document.getElementById(modalId);
+            if (el) el.classList.add('hidden');
+        }
+
+        function showCenterAlert(message) {
+            const msgEl = document.getElementById('centerAlertMessage');
+            if (msgEl) msgEl.textContent = message;
+            openModal('centerAlertModal');
+        }
+
+        function showToast(message, type = 'info') {
+            const container = document.getElementById('toastContainer');
+            if (!container) return;
+            const toast = document.createElement('div');
+            const colorMap = {
+                info: 'bg-slate-900 text-white border-slate-700',
+                warning: 'bg-amber-600 text-white border-amber-500',
+                error: 'bg-rose-600 text-white border-rose-500'
+            };
+            toast.className = `pointer-events-auto px-4 py-2.5 rounded-xl border shadow-xl text-xs font-extrabold flex items-center gap-2 animate-modal ${colorMap[type] || colorMap.info}`;
+            toast.textContent = message;
+            container.appendChild(toast);
+            setTimeout(() => {
+                toast.style.opacity = '0';
+                toast.style.transition = 'opacity 0.25s ease';
+                setTimeout(() => toast.remove(), 260);
+            }, 3000);
+        }
+
+        // ==================== 身分驗證與角色版面切換 ====================
+        function handleAuthButtonClick() {
+            if (state.currentUser) {
+                const name = state.currentUser.fullName || state.currentUser.name;
+                state.currentUser = null;
+                state.viewFilter = 'all';
+                state.staffProxyEditEnabled = false;
+                saveState(true);
+                updateAuthUI();
+                renderMainSchedule();
+                showToast(`已登出（${name}），切換為訪客唯讀模式`);
+            } else {
+                openAuthModal();
+            }
+        }
+
+        function openAuthModal() {
+            document.getElementById('staffIdInput').value = '';
+            document.getElementById('loginErrorMsg').classList.add('hidden');
+            openModal('loginModal');
+            setTimeout(() => document.getElementById('staffIdInput').focus(), 80);
+        }
+
+        function toggleStaffIdVisibility() {
+            const input = document.getElementById('staffIdInput');
+            input.type = input.type === 'password' ? 'text' : 'password';
+        }
+
+        function loginWithStaffId() {
+            const rawInput = document.getElementById('staffIdInput').value || '';
+            const raw = rawInput
+                .replace(/[\uFF01-\uFF5E]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+                .replace(/\s+/g, '')
+                .toUpperCase();
+            const errEl = document.getElementById('loginErrorMsg');
+            if (!raw) {
+                errEl.textContent = '請輸入您的人事號';
+                errEl.classList.remove('hidden');
+                return;
+            }
+            const found = state.staff.find(s => String(s.staffNo || '').trim().toUpperCase() === raw);
+            if (!found) {
+                errEl.textContent = '查無此人事號，請確認英數字是否正確（或洽詢單位主管）';
+                errEl.classList.remove('hidden');
+                return;
+            }
+
+            state.currentUser = found;
+            state.staffProxyEditEnabled = false;
+            saveState(true);
+            closeModal('loginModal');
+            updateAuthUI();
+            renderMainSchedule();
+            const roleNote = isSupervisor() ? '主管完整維護模式・您的整月班別已標示淡黃色網底' : '您的整月班別已標示淡黃色網底';
+            showToast(`歡迎登入：${found.position} ${found.fullName || found.name}（${roleNote}）`);
+            checkAndShowLoginPendingModal();
+        }
+
+        function checkAndShowLoginPendingModal() {
+            if (!state.currentUser) return;
+            const pendingLogs = getPendingLogsForCurrentUser();
+            if (pendingLogs.length === 0) return;
+
+            const user = state.currentUser;
+            const pureUserName = getStaffPureName(user);
+            const titleEl = document.getElementById('loginPendingAlertTitle');
+            const bodyEl = document.getElementById('loginPendingAlertBody');
+            const headerEl = document.getElementById('loginPendingAlertHeader');
+
+            if (isSupervisor()) {
+                headerEl.className = 'bg-[#d97706] px-5 py-4 text-white flex items-center justify-between';
+                titleEl.textContent = '主管待辦：委託主管更改班別尚未確認提醒';
+                const listHtml = pendingLogs.slice(0, 5).map(l =>
+                    `<div class="text-[11px] bg-white border border-amber-200 rounded-lg px-2.5 py-1.5 text-slate-800">
+                        • ${l.date} <strong>${stripPositionPrefix(l.targetName)}</strong>（${l.oldShift} → ${l.newShift}）
+                    </div>`
+                ).join('');
+                bodyEl.innerHTML = `
+                    <p class="text-sm font-black text-amber-950">${pureUserName} 您好：</p>
+                    <p>目前全組共有 <span class="text-rose-600 font-black text-sm">${pendingLogs.length} 筆</span> 同仁「委託主管協助至行政排班系統更改班別」<strong>尚未完成確認</strong>，請協助至行政排班系統修改並於異動紀錄點擊確認完成：</p>
+                    <div class="space-y-1 pt-1">${listHtml}</div>
+                `;
+            } else {
+                headerEl.className = 'bg-rose-600 px-5 py-4 text-white flex items-center justify-between';
+                titleEl.textContent = '行政排班改班尚未完成確認提醒';
+                const listHtml = pendingLogs.slice(0, 5).map(l =>
+                    `<div class="text-[11px] bg-white border border-rose-200 rounded-lg px-2.5 py-1.5 text-slate-800">
+                        • ${l.date} <strong>${stripPositionPrefix(l.targetName)}</strong>（${l.oldShift} → ${l.newShift}）
+                    </div>`
+                ).join('');
+                bodyEl.innerHTML = `
+                    <p class="text-sm font-black text-slate-900">${pureUserName} 您好：</p>
+                    <p>您目前尚有 <span class="text-rose-600 font-black text-sm">${pendingLogs.length} 筆</span> 調班異動紀錄<strong>尚未完成確認</strong>，請至「行政排班系統」確認班別無誤後，前往異動紀錄點擊確認完成：</p>
+                    <div class="space-y-1 pt-1">${listHtml}</div>
+                `;
+            }
+            openModal('loginPendingAlertModal');
+        }
+
+        function toggleStaffProxyEdit(checked) {
+            state.staffProxyEditEnabled = !!checked;
+            saveState(true);
+            showToast(checked ? '已開啟「代班 / 互調修改全組」模式' : '已切換為僅修改本人班別模式');
+        }
+
+        function toggleSupervisorDropdown(evt) {
+            evt?.stopPropagation();
+            const menu = document.getElementById('supervisorDropdownMenu');
+            if (menu) menu.classList.toggle('hidden');
+        }
+
+        async function manualCloudSync() {
+            await pullStateFromCloud({ silent: false, isInitial: false });
+        }
+
+        function saveVerifiedScheduleSnapshot() {
+            if (!isSupervisor()) return;
+            saveState();
+            if (state.currentUser) {
+                const pureOpName = getStaffPureName(state.currentUser);
+                state.logs.unshift({
+                    id: 'LOG_SNAP_' + Date.now(),
+                    timestamp: formatNowTimestamp(),
+                    operator: pureOpName,
+                    date: `${state.year}-${String(state.month).padStart(2, '0')}-01`,
+                    targetId: 'SNAPSHOT',
+                    targetName: `全組 ${state.staff.length} 人`,
+                    oldShift: '-',
+                    newShift: '正式建檔',
+                    detail: `主管執行「儲存正確班表（${state.year}年${state.month}月）」正式建檔確認`,
+                    hrStatus: 'confirmed',
+                    hrConfirmedBy: pureOpName,
+                    hrConfirmedAt: formatRocTimestamp()
+                });
+                saveState();
+            }
+            showToast(`已正式儲存並建檔 ${state.year}年${state.month}月 正確班表`);
+        }
+
+        function toggleDefaultMonthSetting() {
+            const checked = document.getElementById('defaultMonthCheckbox')?.checked;
+            if (checked) {
+                state.defaultYear = state.year;
+                state.defaultMonth = state.month;
+                saveState();
+                showToast(`已將 ${state.year}年${state.month}月 設為系統預設開啟班表`);
+            }
+        }
+
+        function toggleFocusScheduleMode() {
+            state.focusScheduleMode = !state.focusScheduleMode;
+            document.body.classList.toggle('focus-schedule-mode', state.focusScheduleMode);
+            const btn = document.getElementById('focusModeBtn');
+            if (btn) {
+                btn.className = state.focusScheduleMode
+                    ? 'px-2.5 py-1 rounded-lg border border-indigo-400 bg-indigo-50 text-indigo-800 font-extrabold text-xs transition'
+                    : 'px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-extrabold text-xs transition';
+                btn.textContent = state.focusScheduleMode ? '🔙 還原完整上方資訊' : '✨ 僅重點顯示排班表';
+            }
+        }
+
+        function getPendingLogsForCurrentUser() {
+            if (!state.currentUser) return [];
+            const myId = state.currentUser.id;
+            const myFullName = state.currentUser.fullName || '';
+            const myShortName = state.currentUser.name || '';
+            return (state.logs || []).filter(log => {
+                if (isSupervisor()) {
+                    // 三位主管登入時：僅提醒「委託主管更改班別，尚未確認」(help_requested) 的筆數
+                    return log.hrStatus === 'help_requested';
+                }
+
+                // 一般同仁登入時：只要「班表對象是自己」且狀態為「尚未確認」(pending)，就納入提醒筆數
+                if (log.hrStatus === 'pending' || (!log.hrStatus && log.requireHrConfirm)) {
+                    const isTargetMe = log.targetId === myId ||
+                        (myFullName && log.targetName && log.targetName.includes(myFullName)) ||
+                        (myShortName && log.targetName && log.targetName.includes(myShortName));
+                    return isTargetMe;
+                }
+
+                return false;
+            });
+        }
+
+        function renderPendingHrAlertBanner() {
+            // 改以中央彈出視窗（#loginPendingAlertModal）提示，不再於頂部橫幅顯示黃色橫條
+            return '';
+        }
+
+        function updateAuthUI() {
+            const headerControls = document.getElementById('headerAuthControls');
+            const infoBannerCard = document.getElementById('infoBannerCard');
+            const toolbarActionRow = document.getElementById('toolbarActionRow');
+            const filterAllBtn = document.getElementById('filterAllBtn');
+            const filterMineBtn = document.getElementById('filterMineBtn');
+            const defaultCb = document.getElementById('defaultMonthCheckbox');
+
+            if (defaultCb) {
+                defaultCb.checked = (state.defaultYear === state.year && state.defaultMonth === state.month);
+            }
+
+            if (filterAllBtn && filterMineBtn) {
+                if (state.viewFilter === 'mine' && state.currentUser) {
+                    filterMineBtn.className = 'px-2.5 py-1 rounded-md bg-teal-50 text-teal-800 border border-teal-200 shadow-sm transition';
+                    filterAllBtn.className = 'px-2.5 py-1 rounded-md text-slate-600 hover:text-slate-900 transition';
+                } else {
+                    filterAllBtn.className = 'px-2.5 py-1 rounded-md bg-teal-50 text-teal-800 border border-teal-200 shadow-sm transition';
+                    filterMineBtn.className = 'px-2.5 py-1 rounded-md text-slate-600 hover:text-slate-900 transition';
+                }
+            }
+
+            const legendHtml = `
+                <span class="inline-flex items-center gap-1.5 flex-wrap text-[11px] bg-white/90 border border-slate-200 rounded-lg px-2.5 py-1">
+                    <span class="font-extrabold text-rose-600">紅字：例休／特休／假別</span>
+                    <span class="text-slate-300">|</span>
+                    <span class="font-extrabold text-emerald-700">綠字：小夜 (S2／W7／E6／E△／E▲)</span>
+                    <span class="text-slate-300">|</span>
+                    <span class="font-extrabold text-slate-900">黑字：日班／大夜 (N)</span>
+                    <span class="text-slate-300">|</span>
+                    <span class="inline-flex items-center gap-1 font-bold text-slate-700"><span class="px-1.5 py-0.2 rounded bg-[#fef08a] border border-amber-300 text-amber-900 font-black">黃底</span>加班</span>
+                    <span class="inline-flex items-center gap-1 font-bold text-slate-700"><span class="px-1.5 py-0.2 rounded bg-[#bae6fd] border border-sky-300 text-sky-900 font-black">藍底</span>暫排班</span>
+                </span>
+            `;
+
+            if (!state.currentUser) {
+                headerControls.innerHTML = `
+                    <span class="px-3 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-bold text-amber-200">
+                        訪客唯讀瀏覽模式
+                    </span>
+                    <button type="button" onclick="openAuthModal()"
+                        class="px-3.5 py-1.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 font-black text-xs shadow transition flex items-center gap-1.5">
+                        <span>🔑 同仁人事號登入</span>
+                    </button>
+                `;
+
+                infoBannerCard.innerHTML = `
+                    <div class="space-y-2">
+                        ${renderPendingHrAlertBanner()}
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex items-center gap-2 flex-wrap text-slate-700 font-bold">
+                                <span class="text-sky-600 font-black">ⓘ</span>
+                                <span>目前為訪客瀏覽模式（免登入即可檢視全組班表）；如需調班、查詢或匯出請先登入人事號。</span>
+                                ${legendHtml}
+                            </div>
+                        </div>
+                    </div>
+                `;
+
+                toolbarActionRow.innerHTML = `
+                    <button type="button" onclick="openDateLookupModal()"
+                        class="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-sky-700 text-white font-extrabold text-xs shadow-sm transition flex items-center gap-1.5">
+                        📅 特定日期班別查詢
+                    </button>
+                    <button type="button" onclick="exportScheduleToExcel()"
+                        class="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 font-extrabold text-xs transition flex items-center gap-1.5">
+                        📊 匯出 Excel
+                    </button>
+                    <button type="button" onclick="openLogsModal()"
+                        class="px-3 py-1.5 rounded-lg bg-amber-50/70 hover:bg-amber-100 border border-amber-300 text-amber-900 font-extrabold text-xs transition flex items-center gap-1.5">
+                        <span>🕒 班表異動歷史紀錄檔</span>
+                    </button>
+                `;
+                return;
+            }
+
+            const user = state.currentUser;
+            const ymKey = `${state.year}-${state.month}`;
+            const myHrRecord = state.hrConfirmed[ymKey] && state.hrConfirmed[ymKey][user.id];
+            const isMyHrDone = !!myHrRecord;
+            const myHrTimeStr = (typeof myHrRecord === 'string' && myHrRecord) ? ` ${myHrRecord}` : '';
+
+            if (isSupervisor()) {
+                const confirmedCount = state.staff.filter(s => !!(state.hrConfirmed[ymKey] && state.hrConfirmed[ymKey][s.id])).length;
+
+                headerControls.innerHTML = `
+                    <div class="flex items-center gap-2 bg-slate-800/90 border border-slate-700 px-2.5 py-1 rounded-lg">
+                        <span class="px-2 py-0.5 rounded bg-amber-500 text-slate-950 font-black text-[11px]">授權主管</span>
+                        <span class="font-black text-xs text-white">${user.position} ${user.fullName || user.name} (${user.staffNo})</span>
+                    </div>
+                    <button type="button" onclick="openAuthModal()"
+                        class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-extrabold text-xs transition">
+                        切換身分
+                    </button>
+                    <button type="button" onclick="handleAuthButtonClick()"
+                        class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-700 border border-slate-600 text-white font-extrabold text-xs transition flex items-center gap-1">
+                        <span>↪ 登出</span>
+                    </button>
+                `;
+
+                infoBannerCard.innerHTML = `
+                    <div class="space-y-2">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <label class="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-white border border-slate-300 text-slate-800 font-extrabold cursor-pointer shadow-2xs hover:bg-slate-50 shrink-0">
+                                <input type="checkbox" id="monthlyHrDoneCheckbox" ${isMyHrDone ? 'checked' : ''} onchange="toggleMyHrConfirmation()" class="w-3.5 h-3.5 rounded text-teal-600">
+                                <span>我已完成整個月人資行政系統排班${isMyHrDone ? `<span class="text-emerald-600 font-black ml-1">(已完成${myHrTimeStr})</span>` : '<span class="text-rose-600 font-black ml-1">(尚未完成)</span>'}</span>
+                            </label>
+                            <button type="button" onclick="openMonthlyHrTrackingModal()"
+                                class="px-3 py-1 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-extrabold text-xs shadow-2xs transition shrink-0">
+                                📋 全組行政排班核對進度 (${confirmedCount}/${state.staff.length})
+                            </button>
+                        </div>
+                        <div class="flex items-center gap-2 flex-wrap text-slate-800 font-bold">
+                            <span class="text-amber-600 font-black">🛡️</span>
+                            <span>已驗證主管身分：<strong class="text-slate-950">${user.position} ${user.fullName || user.name} (${user.staffNo})</strong>。您擁有全組排班、代班調班、人員與班別代碼完整維護權限。</span>
+                            ${legendHtml}
+                        </div>
+                        ${renderPendingHrAlertBanner()}
+                    </div>
+                `;
+
+                toolbarActionRow.innerHTML = `
+                    <button type="button" onclick="openDateLookupModal()"
+                        class="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-sky-700 text-white font-extrabold text-xs shadow-sm transition flex items-center gap-1.5">
+                        📅 特定日期班別查詢
+                    </button>
+                    <button type="button" onclick="openExcelImportModal()"
+                        class="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-800 font-extrabold text-xs transition flex items-center gap-1.5">
+                        📥 匯入 Excel
+                    </button>
+                    <button type="button" onclick="openClearMonthModal()"
+                        class="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-300 text-rose-700 font-extrabold text-xs transition flex items-center gap-1.5">
+                        🗑️ 清空班表
+                    </button>
+                    <button type="button" onclick="saveVerifiedScheduleSnapshot()"
+                        class="px-3 py-1.5 rounded-lg bg-[#059669] hover:bg-emerald-700 text-white font-extrabold text-xs shadow-sm transition flex items-center gap-1.5">
+                        💾 儲存正確班表
+                    </button>
+                    <button type="button" onclick="exportScheduleToExcel()"
+                        class="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 font-extrabold text-xs transition flex items-center gap-1.5">
+                        📊 匯出 Excel
+                    </button>
+                    <div class="relative inline-block">
+                        <button type="button" onclick="toggleSupervisorDropdown(event)"
+                            class="px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 font-extrabold text-xs transition flex items-center gap-1.5">
+                            <span>⚙️ 主管維護 ▾</span>
+                        </button>
+                        <div id="supervisorDropdownMenu" class="hidden absolute left-0 mt-1 w-48 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-50 text-xs">
+                            <button type="button" onclick="toggleSupervisorDropdown(); openStaffManageModal()"
+                                class="w-full text-left px-3.5 py-2 hover:bg-amber-50 font-extrabold text-slate-800 flex items-center gap-2">
+                                <span>👤 同仁人事號維護檔</span>
+                            </button>
+                            <button type="button" onclick="toggleSupervisorDropdown(); openShiftCodeManageModal()"
+                                class="w-full text-left px-3.5 py-2 hover:bg-indigo-50 font-extrabold text-slate-800 flex items-center gap-2">
+                                <span>🏷️ 班別代碼維護檔</span>
+                            </button>
+                        </div>
+                    </div>
+                    <button type="button" onclick="openLogsModal()"
+                        class="px-3 py-1.5 rounded-lg bg-amber-50/70 hover:bg-amber-100 border border-amber-300 text-amber-900 font-extrabold text-xs transition flex items-center gap-1.5">
+                        <span>🕒 班表異動歷史紀錄檔</span>
+                        ${getPendingLogsForCurrentUser().length > 0
+                            ? `<span class="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-rose-100 border border-rose-300 text-rose-600 font-black text-xs leading-none">${getPendingLogsForCurrentUser().length}</span>`
+                            : ''}
+                    </button>
+                `;
+            } else {
+                headerControls.innerHTML = `
+                    <div class="flex items-center gap-2 bg-slate-800/90 border border-slate-700 px-2.5 py-1 rounded-lg">
+                        <span class="px-2 py-0.5 rounded bg-teal-600 text-white font-black text-[11px]">一般同仁</span>
+                        <span class="font-black text-xs text-white">${user.position} ${user.fullName || user.name} (${user.staffNo})</span>
+                    </div>
+                    <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-950/50 border border-amber-500/60 text-amber-200 font-extrabold text-xs cursor-pointer hover:bg-amber-900/50 transition">
+                        <input type="checkbox" id="staffProxyEditToggle" ${state.staffProxyEditEnabled ? 'checked' : ''} onchange="toggleStaffProxyEdit(this.checked)" class="w-3.5 h-3.5 rounded text-amber-500">
+                        <span>代班 / 互調修改全組</span>
+                    </label>
+                    <button type="button" onclick="openAuthModal()"
+                        class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-extrabold text-xs transition">
+                        切換身分
+                    </button>
+                    <button type="button" onclick="handleAuthButtonClick()"
+                        class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-700 border border-slate-600 text-white font-extrabold text-xs transition flex items-center gap-1">
+                        <span>↪ 登出</span>
+                    </button>
+                `;
+
+                infoBannerCard.innerHTML = `
+                    <div class="space-y-2">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <label class="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-white border border-slate-300 text-slate-800 font-extrabold cursor-pointer shadow-2xs hover:bg-slate-50 shrink-0">
+                                <input type="checkbox" id="monthlyHrDoneCheckbox" ${isMyHrDone ? 'checked' : ''} onchange="toggleMyHrConfirmation()" class="w-3.5 h-3.5 rounded text-teal-600">
+                                <span>我已完成整個月人資行政系統排班${isMyHrDone ? `<span class="text-emerald-600 font-black ml-1">(已完成${myHrTimeStr})</span>` : '<span class="text-rose-600 font-black ml-1">(尚未完成)</span>'}</span>
+                            </label>
+                        </div>
+                        <div class="flex items-center gap-2 flex-wrap text-slate-800 font-bold">
+                            <span class="text-sky-600 font-black">ⓘ</span>
+                            <span>已驗證同仁身分：<strong class="text-slate-950">${user.position} ${user.fullName || user.name} (${user.staffNo})</strong>。您可點擊本人班表進行調班異動與行政排班確認。</span>
+                            ${legendHtml}
+                        </div>
+                        ${renderPendingHrAlertBanner()}
+                    </div>
+                `;
+
+                toolbarActionRow.innerHTML = `
+                    <button type="button" onclick="openDateLookupModal()"
+                        class="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-sky-700 text-white font-extrabold text-xs shadow-sm transition flex items-center gap-1.5">
+                        📅 特定日期班別查詢
+                    </button>
+                    <button type="button" onclick="exportScheduleToExcel()"
+                        class="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 font-extrabold text-xs transition flex items-center gap-1.5">
+                        📊 匯出 Excel
+                    </button>
+                    <button type="button" onclick="openLogsModal()"
+                        class="px-3 py-1.5 rounded-lg bg-amber-50/70 hover:bg-amber-100 border border-amber-300 text-amber-900 font-extrabold text-xs transition flex items-center gap-1.5">
+                        <span>🕒 班表異動歷史紀錄檔</span>
+                        ${getPendingLogsForCurrentUser().length > 0
+                            ? `<span class="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-rose-100 border border-rose-300 text-rose-600 font-black text-xs leading-none">${getPendingLogsForCurrentUser().length}</span>`
+                            : ''}
+                    </button>
+                `;
+            }
+        }
+
+        function setViewFilter(mode) {
+            if (mode === 'mine' && !state.currentUser) {
+                showToast('請先登入人事號後切換「僅顯示我的班表」', 'warning');
+                openAuthModal();
+                return;
+            }
+            state.viewFilter = mode;
+            updateAuthUI();
+            renderMainSchedule();
+        }
+
+        // ==================== 本月行政排班核對狀態 ====================
+        function toggleMyHrConfirmation() {
+            if (!state.currentUser) return;
+            const ymKey = `${state.year}-${state.month}`;
+            if (!state.hrConfirmed[ymKey]) state.hrConfirmed[ymKey] = {};
+            const checked = !!document.getElementById('monthlyHrDoneCheckbox')?.checked;
+            const rocTime = formatRocTimestamp().slice(0, 15);
+            state.hrConfirmed[ymKey][state.currentUser.id] = checked ? rocTime : false;
+            saveState();
+            updateAuthUI();
+            showToast(checked ? `已標記本月行政排班系統核對完成（${rocTime}）` : '已取消本月行政排班核對標記');
+        }
+
+        function openMonthlyHrTrackingModal() {
+            if (!isSupervisor()) return;
+            const ymKey = `${state.year}-${state.month}`;
+            const map = state.hrConfirmed[ymKey] || {};
+            const list = document.getElementById('monthlyHrTrackingList');
+            list.innerHTML = state.staff.map(s => {
+                const record = map[s.id];
+                const done = !!record;
+                const timeBadge = (typeof record === 'string' && record)
+                    ? `<div class="text-[10px] font-bold text-emerald-600 mt-0.5">${record} 完成</div>`
+                    : '';
+                return `<div class="flex items-center justify-between px-3 py-2 rounded-xl border ${done ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-50 border-slate-200'}">
+                    <span class="font-bold text-slate-800">${s.position} ${s.fullName || s.name}</span>
+                    <div class="text-right">
+                        <div class="font-extrabold ${done ? 'text-emerald-700' : 'text-rose-600'}">${done ? '已完成' : '尚未確認'}</div>
+                        ${timeBadge}
+                    </div>
+                </div>`;
+            }).join('');
+            openModal('monthlyHrTrackingModal');
+        }
+
+        function clearAllAuditLogsFromTracking() {
+            if (!isSupervisor()) return;
+            const ymKey = `${state.year}-${state.month}`;
+            state.logs = [];
+            // 同步重設當月 19 位同仁的行政排班核對進度為「尚未確認」
+            if (!state.hrConfirmed) state.hrConfirmed = {};
+            state.hrConfirmed[ymKey] = {};
+            saveState();
+            updateAuthUI();
+            // 立即重新渲染目前開啟中的核對進度清單與異動紀錄表
+            openMonthlyHrTrackingModal();
+            const logsModal = document.getElementById('logsModal');
+            if (logsModal && !logsModal.classList.contains('hidden')) {
+                renderLogsTable();
+            }
+            showToast(`已清除測試異動紀錄，並將 ${state.year}年${state.month}月 全組 19 人核對進度重設為「尚未確認」`);
+        }
+
+        function initializeBlankMonthGrid() {
+            ensureMonthScheduleLoaded(state.year, state.month);
+            const ymKey = `${state.year}-${state.month}`;
+            state.staff.forEach(p => {
+                if (!state.schedules[ymKey][p.id]) state.schedules[ymKey][p.id] = {};
+                state.schedules[ymKey][p.id][1] = {
+                    shift: '/',
+                    overtime: false,
+                    temp: false,
+                    addHours: 0,
+                    borrowHours: 0,
+                    annualBorrowHours: 0,
+                    note: ''
+                };
+            });
+            saveState();
+            renderMainSchedule();
+            showToast(`已開啟 ${state.year}年${state.month}月 全組 19 人排班格`);
+        }
+
+        function renderMainSchedule() {
+            const y = state.year;
+            const m = state.month;
+            const days = getDaysInMonth(y, m);
+            const ymKey = `${y}-${m}`;
+            ensureMonthScheduleLoaded(y, m);
+            const monthData = state.schedules[ymKey] || {};
+
+            const emptyBox = document.getElementById('emptySchedulePlaceholder');
+            const wrapper = document.getElementById('scheduleTableWrapper');
+            const statusBadge = document.getElementById('monthStatusBadge');
+
+            const hasAnyShift = state.staff.some(p => {
+                const row = monthData[p.id] || {};
+                return Object.values(row).some(cell => cell && cell.shift && String(cell.shift).trim() !== '');
+            });
+
+            if (!hasAnyShift) {
+                emptyBox.classList.remove('hidden');
+                wrapper.classList.add('hidden');
+                statusBadge.className = 'px-2.5 py-1 rounded-lg text-xs font-extrabold bg-amber-50 text-amber-700 border border-amber-200';
+                statusBadge.textContent = '空白未排班月份';
+                return;
+            }
+
+            emptyBox.classList.add('hidden');
+            wrapper.classList.remove('hidden');
+            statusBadge.className = 'px-2.5 py-1 rounded-lg text-xs font-extrabold bg-emerald-50 text-emerald-700 border border-emerald-200';
+            statusBadge.textContent = '已正式建檔';
+
+            const thead = document.getElementById('scheduleTableHead');
+            let row1 = `<tr class="bg-slate-100 text-[10px]">
+                <th rowspan="2" class="focus-hide-col sticky-col-1 sticky-header-z bg-slate-100 font-extrabold text-slate-700 py-1.5 leading-tight">休六<br>天數</th>
+                <th rowspan="2" class="focus-hide-col sticky-col-2 sticky-header-z bg-slate-100 font-extrabold text-slate-700 py-1.5 leading-tight">休日<br>天數</th>
+                <th rowspan="2" class="sticky-col-3 sticky-header-z bg-slate-100 font-extrabold text-slate-700 py-1.5">班別</th>
+                <th rowspan="2" class="sticky-col-4 sticky-header-z bg-slate-100 font-extrabold text-slate-700 py-1.5">姓名</th>`;
+
+            let row2 = `<tr class="bg-slate-100 text-xs">`;
+
+            for (let d = 1; d <= days; d++) {
+                const wdIdx = getWeekdayIndex(y, m, d);
+                const wdLabel = getWeekdayLabel(y, m, d);
+                const isWeekend = wdIdx === 0 || wdIdx === 6;
+                const holKey = `${y}-${m}-${d}`;
+                const hol = (state.holidays || DEFAULT_SPECIAL_HOLIDAYS)[holKey];
+
+                row1 += `<th onclick="openHolidayManageModal(${d})" title="點擊維護 ${y}年${m}月${d}日 假日或看診狀態"
+                    class="min-w-[40px] h-5 px-0.5 cursor-pointer hover:bg-sky-100/70 transition ${isWeekend ? 'bg-rose-50/90' : 'bg-slate-100'}">
+                    ${hol ? `<span class="inline-block px-1.5 py-0.2 rounded text-[10px] font-black ${hol.color}">${hol.label}</span>` : ''}
+                </th>`;
+
+                row2 += `<th onclick="openHolidayManageModal(${d})" title="點擊維護 ${y}年${m}月${d}日 假日或看診狀態（月會、半天、休診或自訂節日）"
+                    class="min-w-[40px] py-1 leading-tight cursor-pointer hover:bg-teal-100/70 transition ${isWeekend ? 'bg-rose-50 text-rose-600' : 'bg-slate-100 text-slate-700'}">
+                    <div class="font-black text-[11px]">${d}</div>
+                    <div class="text-[10px] font-bold">${wdLabel}</div>
+                </th>`;
+            }
+
+            row1 += `<th rowspan="2" class="min-w-[48px] bg-slate-100 font-extrabold text-slate-700 py-1.5 leading-tight">休假<br>天數</th>
+                <th rowspan="2" class="focus-hide-col min-w-[48px] bg-slate-100 font-extrabold text-emerald-700 py-1.5 leading-tight">小夜<br>天數</th>
+                <th rowspan="2" class="focus-hide-col min-w-[48px] bg-slate-100 font-extrabold text-slate-700 py-1.5 leading-tight">上六<br>小夜</th>
+                <th rowspan="2" class="focus-hide-col min-w-[48px] bg-slate-100 font-extrabold text-slate-700 py-1.5 leading-tight">上日<br>小夜</th>
+            </tr>`;
+            row2 += `</tr>`;
+            thead.innerHTML = row1 + row2;
+
+            let visibleStaff = state.staff;
+            // 顯示層強制去重防呆（避免任何暫存重複列被畫出來）
+            const renderSeen = new Set();
+            visibleStaff = visibleStaff.filter(s => {
+                const k = String(s.staffNo || s.fullName || s.name || s.id || '').trim().toUpperCase();
+                if (!k || renderSeen.has(k)) return false;
+                renderSeen.add(k);
+                return true;
+            });
+            if (state.viewFilter === 'mine' && state.currentUser) {
+                visibleStaff = visibleStaff.filter(s => s.id === state.currentUser.id);
+            }
+
+            const tbody = document.getElementById('scheduleTableBody');
+            tbody.innerHTML = visibleStaff.map(person => {
+                const stats = getPersonMonthlyStats(person, monthData, days, y, m);
+                // 所有 19 位人員（含三位主管與十六位同仁）登入後本人整列皆標示淡黃色網底
+                const isLoggedUserRow = !!(state.currentUser && state.currentUser.id === person.id);
+                const rowClass = isLoggedUserRow ? 'logged-in-user-row h-[33px]' : 'bg-white hover:bg-slate-50/70 h-[33px]';
+
+                let cellsHtml = `
+                    <td class="focus-hide-col sticky-col-1 bg-white font-extrabold text-slate-700 py-1.5">${stats.satOffDisp}</td>
+                    <td class="focus-hide-col sticky-col-2 bg-white font-extrabold text-slate-700 py-1.5">${stats.sunOffDisp}</td>
+                    <td class="sticky-col-3 bg-white font-bold text-slate-700 py-1.5 px-1 text-[11px]">${person.position}</td>
+                    <td class="sticky-col-4 bg-white font-black text-slate-900 py-1.5 px-1 text-xs">${person.name}</td>
+                `;
+
+                for (let d = 1; d <= days; d++) {
+                    const cell = monthData[person.id]?.[d] || { shift: '' };
+                    const sc = String(cell.shift || '').trim();
+                    const wdIdx = getWeekdayIndex(y, m, d);
+                    const isWeekend = wdIdx === 0 || wdIdx === 6;
+
+                    let extraBg = isWeekend ? 'bg-rose-50/25' : 'bg-white';
+                    if (cell.overtime) extraBg = 'cell-note-overtime';
+                    else if (cell.temp) extraBg = 'cell-note-temp';
+
+                    const subParts = [];
+                    if (cell.addHours > 0) subParts.push(`+${cell.addHours}h`);
+                    if (cell.borrowHours > 0) subParts.push(`-${cell.borrowHours}h`);
+                    if (cell.annualBorrowHours > 0) subParts.push(`V-${cell.annualBorrowHours}`);
+                    const subTag = subParts.length > 0
+                        ? `<div class="text-[10px] leading-none text-amber-800 font-extrabold mt-0.5">${subParts.join(' ')}</div>`
+                        : '';
+
+                    cellsHtml += `<td onclick="handleCellClick('${person.id}', ${d})"
+                        class="py-1 px-0.5 cursor-pointer transition hover:ring-2 hover:ring-inset hover:ring-teal-500 ${extraBg}">
+                        <div class="${getShiftTextClass(sc)} text-xs leading-tight">${sc}</div>
+                        ${subTag}
+                    </td>`;
+                }
+
+                cellsHtml += `
+                    <td class="bg-slate-50/70 font-black text-slate-900 py-1.5">${stats.leaveDisp}</td>
+                    <td class="focus-hide-col bg-slate-50/70 font-black text-emerald-600 py-1.5">${stats.nightDisp}</td>
+                    <td class="focus-hide-col bg-slate-50/70 font-extrabold text-slate-700 py-1.5">${stats.satNightDisp}</td>
+                    <td class="focus-hide-col bg-slate-50/70 font-extrabold text-slate-700 py-1.5">${stats.sunNightDisp}</td>
+                `;
+
+                return `<tr class="${rowClass} transition-colors">${cellsHtml}</tr>`;
+            }).join('');
+        }
+
+        // ==================== 點選班別儲存格與雙向調班 ====================
+        function renderEditShiftCardGrid(selectedCode) {
+            const grid = document.getElementById('editShiftCardGrid');
+            if (!grid) return;
+            const cleanSel = String(selectedCode || '').trim();
+            grid.innerHTML = state.shiftDefs.map(d => {
+                const isSelected = d.code === cleanSel;
+                const cardCls = isSelected
+                    ? 'bg-[#0d9488] border-[#0d9488] text-white shadow-sm'
+                    : 'bg-white border-slate-200 hover:border-teal-500 text-slate-800';
+                const codeCls = isSelected ? 'text-white font-black' : getShiftTextClass(d.code);
+                const subCls = isSelected ? 'text-teal-100' : 'text-slate-500';
+                return `<button type="button" data-code="${d.code.replace(/"/g, '&quot;')}" onclick="selectEditShiftCard(this.dataset.code)"
+                    class="px-1.5 py-1.5 rounded-lg border text-center transition flex flex-col items-center justify-center ${cardCls}">
+                    <span class="text-xs leading-tight ${codeCls}">${d.code}</span>
+                    <span class="text-[10px] leading-tight mt-0.5 truncate max-w-full ${subCls}">${d.label}</span>
+                </button>`;
+            }).join('');
+        }
+
+        function selectEditShiftCard(code) {
+            document.getElementById('editNewShiftInput').value = code;
+            renderEditShiftCardGrid(code);
+            updateHalfDayHint(code);
+        }
+
+        function onCustomShiftInput(val) {
+            renderEditShiftCardGrid(val.trim());
+            updateHalfDayHint(val.trim());
+        }
+
+        function toggleHoursInput(checkId, inputId) {
+            const cb = document.getElementById(checkId);
+            const inp = document.getElementById(inputId);
+            if (!cb || !inp) return;
+            if (cb.checked) {
+                if (!inp.value || parseFloat(inp.value) <= 0) {
+                    inp.value = '0.5';
+                }
+                inp.focus();
+            } else {
+                inp.value = '';
+            }
+        }
+
+        function syncHoursCheckbox(inputId, checkId) {
+            const inp = document.getElementById(inputId);
+            const cb = document.getElementById(checkId);
+            if (!inp || !cb) return;
+            const v = parseFloat(inp.value);
+            cb.checked = !isNaN(v) && v > 0;
+        }
+
+        function clearAllShiftStatusNotes() {
+            document.getElementById('noteOvertime').checked = false;
+            document.getElementById('noteTemp').checked = false;
+            document.getElementById('noteAddHoursCheck').checked = false;
+            document.getElementById('noteAddHours').value = '';
+            document.getElementById('noteBorrowHoursCheck').checked = false;
+            document.getElementById('noteBorrowHours').value = '';
+            document.getElementById('noteAnnualBorrowCheck').checked = false;
+            document.getElementById('noteAnnualBorrowHours').value = '';
+            showToast('已清除全部 5 項班別狀態備註');
+        }
+
+        function handleCellClick(staffId, day) {
+            if (!state.currentUser) {
+                showToast('請先輸入個人人事號登入後，再進行調班或註記', 'warning');
+                openAuthModal();
+                return;
+            }
+            if (!isSupervisor() && !state.staffProxyEditEnabled && state.currentUser.id !== staffId) {
+                showToast('請點選您本人班表進行調班（或於上方勾選「代班 / 互調修改全組」）', 'warning');
+                return;
+            }
+
+            const person = state.staff.find(s => s.id === staffId);
+            if (!person) return;
+
+            const ymKey = `${state.year}-${state.month}`;
+            ensureMonthScheduleLoaded(state.year, state.month);
+            const cell = state.schedules[ymKey][staffId]?.[day] || {
+                shift: '', overtime: false, temp: false, addHours: 0, borrowHours: 0, annualBorrowHours: 0, note: ''
+            };
+
+            editingContext = { year: state.year, month: state.month, day, staffId };
+
+            const wdLabel = getWeekdayLabel(state.year, state.month, day);
+            document.getElementById('editShiftSubtitle').textContent =
+                `班表對象：${person.position} ${person.fullName || person.name}｜日期：${state.year}年${state.month}月${day}日（星期${wdLabel}）`;
+
+            const curBadge = document.getElementById('editCurrentShiftBadge');
+            curBadge.textContent = cell.shift || '空白';
+            curBadge.className = `px-2.5 py-0.5 rounded-lg bg-slate-100 border border-slate-300 text-sm ${getShiftTextClass(cell.shift)}`;
+
+            document.getElementById('editNewShiftInput').value = cell.shift || '';
+            renderEditShiftCardGrid(cell.shift || '');
+            updateHalfDayHint(cell.shift || '');
+
+            const partnerSelect = document.getElementById('swapPartnerSelect');
+            const ymData = state.schedules[ymKey] || {};
+            partnerSelect.innerHTML = `<option value="">-- 請點選調班對象姓名（非必填） --</option>` +
+                state.staff.filter(s => s.id !== staffId).map(s => {
+                    const pShift = ymData[s.id]?.[day]?.shift || '空白';
+                    return `<option value="${s.id}">${s.position} ${s.fullName || s.name}（當日班別：${pShift}）</option>`;
+                }).join('');
+            document.getElementById('swapPreviewHint').classList.add('hidden');
+
+            document.getElementById('noteOvertime').checked = !!cell.overtime;
+            document.getElementById('noteTemp').checked = !!cell.temp;
+
+            const addH = parseFloat(cell.addHours) || 0;
+            document.getElementById('noteAddHoursCheck').checked = addH > 0;
+            document.getElementById('noteAddHours').value = addH > 0 ? addH : '';
+
+            const borH = parseFloat(cell.borrowHours) || 0;
+            document.getElementById('noteBorrowHoursCheck').checked = borH > 0;
+            document.getElementById('noteBorrowHours').value = borH > 0 ? borH : '';
+
+            const annH = parseFloat(cell.annualBorrowHours) || 0;
+            document.getElementById('noteAnnualBorrowCheck').checked = annH > 0;
+            document.getElementById('noteAnnualBorrowHours').value = annH > 0 ? annH : '';
+
+            document.getElementById('editReasonCategory').value = '調班';
+            document.getElementById('editReasonInput').value = cell.note || '';
+
+            openModal('editShiftModal');
+        }
+
+        function updateHalfDayHint(code) {
+            const hint = document.getElementById('halfDayHintText');
+            if (!hint) return;
+            if (isHalfDayShift(code)) {
+                hint.classList.remove('hidden');
+            } else {
+                hint.classList.add('hidden');
+            }
+        }
+
+        function onSwapPartnerChange() {
+            const partnerId = document.getElementById('swapPartnerSelect').value;
+            const hintEl = document.getElementById('swapPreviewHint');
+            if (!partnerId || !editingContext) {
+                hintEl.classList.add('hidden');
+                return;
+            }
+            const { year, month, day, staffId } = editingContext;
+            const ymKey = `${year}-${month}`;
+            const personA = state.staff.find(s => s.id === staffId);
+            const personB = state.staff.find(s => s.id === partnerId);
+            const shiftA = state.schedules[ymKey]?.[staffId]?.[day]?.shift || '空白';
+            const shiftB = state.schedules[ymKey]?.[partnerId]?.[day]?.shift || '空白';
+            const targetVal = shiftB === '空白' ? '' : shiftB;
+
+            document.getElementById('editNewShiftInput').value = targetVal;
+            renderEditShiftCardGrid(targetVal);
+            updateHalfDayHint(shiftB);
+
+            hintEl.textContent = `雙向互換預覽：${personA.name}（${shiftA} → ${shiftB}） ⇄ ${personB.name}（${shiftB} → ${shiftA}）`;
+            hintEl.classList.remove('hidden');
+        }
+
+        function saveShiftEdit() {
+            if (!editingContext || !state.currentUser) return;
+            const { year, month, day, staffId } = editingContext;
+            const ymKey = `${year}-${month}`;
+            ensureMonthScheduleLoaded(year, month);
+
+            const person = state.staff.find(s => s.id === staffId);
+            const prevCell = state.schedules[ymKey][staffId]?.[day] || {
+                shift: '', overtime: false, temp: false, addHours: 0, borrowHours: 0, annualBorrowHours: 0, note: ''
+            };
+            const oldShift = prevCell.shift || '';
+            const newShift = document.getElementById('editNewShiftInput').value.trim();
+            const partnerId = document.getElementById('swapPartnerSelect').value;
+            const reasonCat = document.getElementById('editReasonCategory')?.value || '';
+            const reasonText = document.getElementById('editReasonInput').value.trim();
+
+            const overtime = document.getElementById('noteOvertime').checked;
+            const temp = document.getElementById('noteTemp').checked;
+            const addHours = document.getElementById('noteAddHoursCheck').checked
+                ? (parseFloat(document.getElementById('noteAddHours').value) || 0)
+                : 0;
+            const borrowHours = document.getElementById('noteBorrowHoursCheck').checked
+                ? (parseFloat(document.getElementById('noteBorrowHours').value) || 0)
+                : 0;
+            const annualBorrowHours = document.getElementById('noteAnnualBorrowCheck').checked
+                ? (parseFloat(document.getElementById('noteAnnualBorrowHours').value) || 0)
+                : 0;
+
+            state.schedules[ymKey][staffId][day] = {
+                shift: newShift,
+                overtime,
+                temp,
+                addHours,
+                borrowHours,
+                annualBorrowHours,
+                note: reasonText
+            };
+
+            const operatorName = `${getStaffPureName(state.currentUser)} (${state.currentUser.staffNo})`;
+            const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+            const wdLabel = getWeekdayLabel(year, month, day);
+            const noteTags = [];
+            if (overtime) noteTags.push('加班（黃底）');
+            if (temp) noteTags.push('暫排（藍底）');
+            if (addHours > 0) noteTags.push(`加時數 +${addHours}hr`);
+            if (borrowHours > 0) noteTags.push(`借休時數 -${borrowHours}hr`);
+            if (annualBorrowHours > 0) noteTags.push(`特休借休 V-${annualBorrowHours}`);
+            if (reasonText) noteTags.push(reasonText);
+
+            // 記錄原本有哪些狀態備註被清除，方便異動紀錄清楚呈現
+            const prevNoteTags = [];
+            if (prevCell.overtime) prevNoteTags.push('加班（黃底）');
+            if (prevCell.temp) prevNoteTags.push('暫排（藍底）');
+            if ((parseFloat(prevCell.addHours) || 0) > 0) prevNoteTags.push(`加時數 +${parseFloat(prevCell.addHours)}hr`);
+            if ((parseFloat(prevCell.borrowHours) || 0) > 0) prevNoteTags.push(`借休時數 -${parseFloat(prevCell.borrowHours)}hr`);
+            if ((parseFloat(prevCell.annualBorrowHours) || 0) > 0) prevNoteTags.push(`特休借休 V-${parseFloat(prevCell.annualBorrowHours)}`);
+            if (prevCell.note && String(prevCell.note).trim()) prevNoteTags.push(String(prevCell.note).trim());
+
+            const clearedDetailText = prevNoteTags.length > 0
+                ? `${prevNoteTags.join('、')}（全部清除）`
+                : '無特殊備註（全部清除）';
+
+            // 判斷是否僅異動 5 項班別狀態備註（班別本身未變更且無雙向調班）
+            const isShiftChanged = (oldShift !== newShift) || !!partnerId;
+            latestCreatedLogIds = [];
+
+            if (partnerId) {
+                const partner = state.staff.find(s => s.id === partnerId);
+                const partnerPrev = state.schedules[ymKey][partnerId]?.[day] || { shift: '' };
+                const partnerOldShift = partnerPrev.shift || '';
+                state.schedules[ymKey][partnerId][day] = {
+                    ...partnerPrev,
+                    shift: oldShift
+                };
+
+                const logIdA = 'LOG_' + Date.now() + '_A';
+                const logIdB = 'LOG_' + Date.now() + '_B';
+                latestCreatedLogIds = [logIdA, logIdB];
+
+                const personPureName = getStaffPureName(person);
+                const partnerPureName = getStaffPureName(partner);
+                const swapDetailTextA = `雙向調班(${personPureName} ${oldShift || '空白'} 與${partnerPureName} ${partnerOldShift || '空白'} 互換)`;
+                const swapDetailTextB = `雙向調班(${partnerPureName} ${partnerOldShift || '空白'} 與${personPureName} ${oldShift || '空白'} 互換)`;
+
+                state.logs.unshift({
+                    id: logIdB,
+                    timestamp: formatNowTimestamp(),
+                    operator: operatorName,
+                    date: dateStr,
+                    targetId: partner.id,
+                    targetName: partnerPureName,
+                    oldShift: partnerOldShift || '空白',
+                    newShift: oldShift || '空白',
+                    detail: swapDetailTextB,
+                    requireHrConfirm: true,
+                    hrStatus: 'pending',
+                    hrConfirmedBy: '',
+                    hrConfirmedAt: ''
+                });
+                state.logs.unshift({
+                    id: logIdA,
+                    timestamp: formatNowTimestamp(),
+                    operator: operatorName,
+                    date: dateStr,
+                    targetId: person.id,
+                    targetName: personPureName,
+                    oldShift: oldShift || '空白',
+                    newShift: newShift || '空白',
+                    detail: `${swapDetailTextA}${noteTags.length ? '｜' + noteTags.join('、') : ''}`,
+                    requireHrConfirm: true,
+                    hrStatus: 'pending',
+                    hrConfirmedBy: '',
+                    hrConfirmedAt: ''
+                });
+
+                const summaryCard = document.getElementById('postSaveSummaryCard');
+                if (summaryCard) {
+                    summaryCard.innerHTML = `
+                        <p class="font-black text-teal-800 text-sm flex items-center gap-1.5">
+                            <span>🔄 已完成雙向自動互換班別（已產生 2 筆異動紀錄）：</span>
+                        </p>
+                        <p class="text-slate-700 font-bold">異動日期：${year}年${month}月${day}日（星期${wdLabel}）</p>
+                        <div class="pt-1.5 border-t border-slate-200 space-y-1 font-extrabold text-slate-900">
+                            <div>1. ${personPureName}：${oldShift || '空白'} → <span class="${getShiftTextClass(newShift)}">${newShift || '空白'}</span></div>
+                            <div>2. ${partnerPureName}：${partnerOldShift || '空白'} → <span class="${getShiftTextClass(oldShift)}">${oldShift || '空白'}</span></div>
+                        </div>
+                        <p class="text-rose-600 font-extrabold pt-1 leading-relaxed">
+                            ※ 提醒：${person.name} 與 ${partner.name} 兩位同仁皆需至「行政排班系統」更改正確班別，雙方各自登入確認完成後才不再提醒！
+                        </p>
+                    `;
+                }
+            } else {
+                const prefix = isShiftChanged ? (reasonCat ? `[${reasonCat}] ` : '') : '狀態備註更新・';
+                const logIdSingle = 'LOG_' + Date.now() + '_S';
+                if (isShiftChanged) latestCreatedLogIds = [logIdSingle];
+                const simpleActor = getStaffPureName(state.currentUser);
+                const personPureName = getStaffPureName(person);
+
+                state.logs.unshift({
+                    id: logIdSingle,
+                    timestamp: formatNowTimestamp(),
+                    operator: operatorName,
+                    date: dateStr,
+                    targetId: person.id,
+                    targetName: personPureName,
+                    oldShift: oldShift || '空白',
+                    newShift: newShift || '空白',
+                    detail: prefix + (noteTags.length ? noteTags.join('、') : clearedDetailText),
+                    requireHrConfirm: isShiftChanged,
+                    hrStatus: isShiftChanged ? 'pending' : 'note_done',
+                    hrConfirmedBy: isShiftChanged ? '' : simpleActor,
+                    hrConfirmedAt: isShiftChanged ? '' : formatRocTimestamp()
+                });
+
+                const summaryCard = document.getElementById('postSaveSummaryCard');
+                if (summaryCard) {
+                    summaryCard.innerHTML = `
+                        <p class="font-black text-teal-800 text-sm flex items-center gap-1.5">
+                            <span>📝 已完成班別異動更新（已寫入異動紀錄）：</span>
+                        </p>
+                        <p class="text-slate-700 font-bold">異動日期：${year}年${month}月${day}日（星期${wdLabel}）</p>
+                        <div class="pt-1.5 border-t border-slate-200 font-extrabold text-slate-900">
+                            1. ${personPureName}：${oldShift || '空白'} → <span class="${getShiftTextClass(newShift)}">${newShift || '空白'}</span>
+                        </div>
+                        <p class="text-rose-600 font-extrabold pt-1 leading-relaxed">
+                            ※ 提醒：${person.name} 需至「行政排班系統」更改正確班別，登入確認完成後才不再提醒！
+                        </p>
+                    `;
+                }
+            }
+
+            saveState();
+            closeModal('editShiftModal');
+            renderMainSchedule();
+            updateAuthUI();
+
+            if (isShiftChanged) {
+                openModal('postSaveReminderModal');
+            } else {
+                showToast('已更新班別狀態備註並同步雲端');
+            }
+        }
+
+        function confirmHrDoneFromReminder() {
+            if (!state.currentUser) return;
+            const confirmer = getStaffPureName(state.currentUser);
+            const rocTime = formatRocTimestamp();
+
+            (state.logs || []).forEach(log => {
+                if (latestCreatedLogIds.includes(log.id)) {
+                    // 單筆異動直接核銷；雙向調班時「僅核銷操作者自己那一筆」，對方那一筆維持 pending（尚未確認）
+                    if (latestCreatedLogIds.length === 1 || log.targetId === state.currentUser.id) {
+                        log.hrStatus = 'confirmed';
+                        log.hrConfirmedBy = confirmer;
+                        log.hrConfirmedAt = rocTime;
+                    } else {
+                        log.hrStatus = 'pending';
+                        log.hrConfirmedBy = '';
+                        log.hrConfirmedAt = '';
+                    }
+                }
+            });
+
+            saveState();
+            closeModal('postSaveReminderModal');
+            updateAuthUI();
+            showToast(`已完成確認您本人的行政排班改班（${confirmer} ${rocTime}），調班對象那一筆將待對方登入確認`);
+        }
+
+        function deferHrReminderModal() {
+            (state.logs || []).forEach(log => {
+                if (latestCreatedLogIds.includes(log.id)) {
+                    log.hrStatus = 'pending';
+                    log.hrConfirmedBy = '';
+                    log.hrConfirmedAt = '';
+                }
+            });
+            saveState();
+            closeModal('postSaveReminderModal');
+            updateAuthUI();
+            showToast('已標記為「尚未確認」，下次登入將提醒雙方完成確認');
+        }
+
+        function requestSupervisorHelpFromReminder() {
+            if (!state.currentUser) return;
+            const requester = getStaffPureName(state.currentUser);
+            (state.logs || []).forEach(log => {
+                if (latestCreatedLogIds.includes(log.id)) {
+                    log.hrStatus = 'help_requested';
+                    log.helpRequestedBy = requester;
+                    log.hrConfirmedBy = '';
+                    log.hrConfirmedAt = '';
+                }
+            });
+            saveState();
+            closeModal('postSaveReminderModal');
+            updateAuthUI();
+            showToast('已標記為「委託主管更改班別，尚未確認」，三位主管登入將收到提醒');
+        }
+
+        function confirmSingleLogHrDone(logId) {
+            if (!state.currentUser) return;
+            const log = (state.logs || []).find(l => l.id === logId);
+            if (!log) return;
+
+            // 若為「委託主管更改班別，尚未確認」，僅限三位授權主管可執行確認
+            if (log.hrStatus === 'help_requested') {
+                if (!isSupervisor()) {
+                    showToast('此筆為委託主管更改班別，僅限授權主管（林莉娟、謝麗雯、蔡佩君）可確認完成', 'warning');
+                    return;
+                }
+            } else {
+                // 一般「尚未確認」紀錄：檢核是否為該筆「班表對象」本人（比對人員 ID 與人事號）
+                const targetStaff = (state.staff || []).find(s =>
+                    s.id === log.targetId ||
+                    (log.targetName && (s.fullName === stripPositionPrefix(log.targetName) || s.name === stripPositionPrefix(log.targetName)))
+                );
+                const myId = String(state.currentUser.id || '');
+                const myStaffNo = String(state.currentUser.staffNo || '').trim().toUpperCase();
+                const isTargetSelf = (log.targetId && log.targetId === myId) ||
+                    (targetStaff && (targetStaff.id === myId || String(targetStaff.staffNo || '').trim().toUpperCase() === myStaffNo));
+
+                if (!isTargetSelf) {
+                    showCenterAlert('非本人，無法完成確認!');
+                    return;
+                }
+            }
+
+            const confirmer = getStaffPureName(state.currentUser);
+            const rocTime = formatRocTimestamp();
+
+            log.hrStatus = 'confirmed';
+            log.hrConfirmedBy = confirmer;
+            log.hrConfirmedAt = rocTime;
+
+            saveState();
+            renderLogsTable();
+            updateAuthUI();
+            showToast(`已完成確認：${confirmer} ${rocTime}`);
+        }
+
+        // ==================== 特定日期班別查詢（月曆快速查班） ====================
+        function openDateLookupModal() {
+            lookupYear = state.year;
+            lookupMonth = state.month;
+            lookupSelectedDay = 1;
+            lookupFilter = 'all';
+            renderDateLookupModal();
+            openModal('dateLookupModal');
+        }
+
+        function shiftLookupMonth(delta) {
+            lookupMonth += delta;
+            if (lookupMonth < 1) { lookupMonth = 12; lookupYear--; }
+            if (lookupMonth > 12) { lookupMonth = 1; lookupYear++; }
+            const maxDays = getDaysInMonth(lookupYear, lookupMonth);
+            if (lookupSelectedDay > maxDays) lookupSelectedDay = 1;
+            renderDateLookupModal();
+        }
+
+        function onLookupDropdownChange() {
+            lookupYear = parseInt(document.getElementById('lookupYearSelect').value, 10);
+            lookupMonth = parseInt(document.getElementById('lookupMonthSelect').value, 10);
+            const maxDays = getDaysInMonth(lookupYear, lookupMonth);
+            if (lookupSelectedDay > maxDays) lookupSelectedDay = 1;
+            renderDateLookupModal();
+        }
+
+        function onLookupQuickDatePick(val) {
+            if (!val) return;
+            const parts = val.split('-').map(Number);
+            if (parts.length === 3) {
+                lookupYear = parts[0];
+                lookupMonth = parts[1];
+                lookupSelectedDay = parts[2];
+                renderDateLookupModal();
+            }
+        }
+
+        function selectLookupDay(d) {
+            lookupSelectedDay = d;
+            renderDateLookupModal();
+        }
+
+        function setLookupFilter(f) {
+            lookupFilter = f;
+            renderDateLookupModal();
+        }
+
+        function renderDateLookupModal() {
+            const y = lookupYear;
+            const m = lookupMonth;
+            const days = getDaysInMonth(y, m);
+            const ymKey = `${y}-${m}`;
+            ensureMonthScheduleLoaded(y, m);
+            const monthData = state.schedules[ymKey] || {};
+            const focusUser = state.currentUser || state.staff[0];
+
+            document.getElementById('lookupYearSelect').value = String(y);
+            document.getElementById('lookupMonthSelect').value = String(m);
+            document.getElementById('lookupQuickDateInput').value =
+                `${y}-${String(m).padStart(2, '0')}-${String(lookupSelectedDay).padStart(2, '0')}`;
+
+            const firstWd = getWeekdayIndex(y, m, 1);
+            const calGrid = document.getElementById('lookupCalendarGrid');
+            let calHtml = '';
+            for (let i = 0; i < firstWd; i++) {
+                calHtml += `<div></div>`;
+            }
+            for (let d = 1; d <= days; d++) {
+                const isSelected = d === lookupSelectedDay;
+                const myShift = monthData[focusUser.id]?.[d]?.shift || '';
+                const shiftColor = isSelected ? 'text-white' : getShiftTextClass(myShift);
+                calHtml += `<button type="button" onclick="selectLookupDay(${d})"
+                    class="py-1.5 rounded-xl border text-center transition flex flex-col items-center justify-center ${
+                        isSelected
+                            ? 'bg-[#0284c7] border-[#0284c7] text-white shadow-md scale-[1.03]'
+                            : 'bg-white border-slate-200 hover:border-sky-400 text-slate-800'
+                    }">
+                    <span class="text-xs font-black leading-tight">${d}</span>
+                    <span class="text-[11px] leading-tight mt-0.5 ${shiftColor}">${myShift || '-'}</span>
+                </button>`;
+            }
+            calGrid.innerHTML = calHtml;
+
+            const pStats = getPersonMonthlyStats(focusUser, monthData, days, y, m);
+            document.getElementById('lookupPersonalStatsCard').innerHTML = `
+                <div class="font-black text-teal-900 mb-1.5 flex items-center justify-between">
+                    <span>📌 ${focusUser.name} ${y}年${m}月個人統計</span>
+                    <span class="text-[11px] font-bold text-teal-700">${focusUser.position}</span>
+                </div>
+                <div class="grid grid-cols-3 gap-2 text-center bg-white rounded-xl p-2 border border-teal-100">
+                    <div>
+                        <div class="text-[11px] text-slate-500 font-bold">上班天數</div>
+                        <div class="text-sm font-black text-slate-900">${pStats.workDisp || '0'} 天</div>
+                    </div>
+                    <div>
+                        <div class="text-[11px] text-slate-500 font-bold">休假天數</div>
+                        <div class="text-sm font-black text-rose-600">${pStats.leaveDisp || '0'} 天</div>
+                    </div>
+                    <div>
+                        <div class="text-[11px] text-slate-500 font-bold">小夜天數</div>
+                        <div class="text-sm font-black text-emerald-600">${pStats.nightDisp || '0'} 天</div>
+                    </div>
+                </div>
+            `;
+
+            const wdLabel = getWeekdayLabel(y, m, lookupSelectedDay);
+            document.getElementById('lookupResultHeading').textContent =
+                `${y}年${m}月${lookupSelectedDay}日（星期${wdLabel}）班別查詢結果`;
+
+            let totalDutyCount = 0;
+            let totalLeaveCount = 0;
+            state.staff.forEach(p => {
+                const sc = monthData[p.id]?.[lookupSelectedDay]?.shift || '';
+                if (!sc || isLeaveCode(sc)) totalLeaveCount++;
+                else totalDutyCount++;
+            });
+            document.getElementById('lookupResultSubsummary').textContent =
+                `全組共 ${state.staff.length} 人：值班／上班 ${totalDutyCount} 人・休假／請假 ${totalLeaveCount} 人`;
+
+            document.querySelectorAll('#lookupFilterPills .lookup-pill').forEach(btn => {
+                const active = btn.getAttribute('data-filter') === lookupFilter;
+                btn.className = active
+                    ? 'lookup-pill px-3 py-1.5 rounded-lg text-xs font-extrabold bg-[#0284c7] text-white shadow-sm transition'
+                    : 'lookup-pill px-3 py-1.5 rounded-lg text-xs font-extrabold bg-slate-100 hover:bg-slate-200 text-slate-700 transition';
+            });
+
+            const filteredStaff = state.staff.filter(p => {
+                const sc = monthData[p.id]?.[lookupSelectedDay]?.shift || '';
+                if (lookupFilter === 'mine') return p.id === focusUser.id;
+                if (lookupFilter === 'day') return sc && !isLeaveCode(sc) && !isEveningShift(sc) && !isNightShift(sc);
+                if (lookupFilter === 'evening') return isEveningShift(sc);
+                if (lookupFilter === 'night') return isNightShift(sc);
+                if (lookupFilter === 'leave') return !sc || isLeaveCode(sc);
+                return true;
+            });
+
+            const dutyList = filteredStaff.filter(p => {
+                const sc = monthData[p.id]?.[lookupSelectedDay]?.shift || '';
+                return sc && !isLeaveCode(sc);
+            });
+            const leaveList = filteredStaff.filter(p => {
+                const sc = monthData[p.id]?.[lookupSelectedDay]?.shift || '';
+                return !sc || isLeaveCode(sc);
+            });
+
+            const renderStaffCard = (p) => {
+                const sc = monthData[p.id]?.[lookupSelectedDay]?.shift || '未排';
+                const def = getShiftDef(sc);
+                const timeText = (def && def.start && def.end) ? `${def.start}-${def.end}` : (def ? def.label : '');
+                const isSelf = state.currentUser && state.currentUser.id === p.id;
+                return `<div class="bg-white rounded-2xl border ${isSelf ? 'border-teal-500 ring-1 ring-teal-400' : 'border-slate-200'} px-4 py-3 flex items-center justify-between shadow-sm">
+                    <div class="flex items-center gap-2">
+                        <span class="text-xs font-bold text-slate-500">${p.position}</span>
+                        <span class="text-sm font-black text-slate-900">${p.fullName || p.name}</span>
+                        ${isSelf ? `<span class="px-2 py-0.5 rounded-md bg-teal-600 text-white text-[10px] font-extrabold">本人</span>` : ''}
+                    </div>
+                    <div class="text-right">
+                        <div class="text-sm ${getShiftTextClass(sc)}">${sc}</div>
+                        ${timeText ? `<div class="text-[11px] font-mono text-slate-400">${timeText}</div>` : ''}
+                    </div>
+                </div>`;
+            };
+
+            let resultsHtml = '';
+            if (dutyList.length > 0) {
+                resultsHtml += `<div>
+                    <h5 class="text-xs font-black text-emerald-800 mb-2 flex items-center gap-1.5">
+                        <span>🩺 當日值班／上班同仁（${dutyList.length} 人）</span>
+                    </h5>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">${dutyList.map(renderStaffCard).join('')}</div>
+                </div>`;
+            }
+            if (leaveList.length > 0) {
+                resultsHtml += `<div>
+                    <h5 class="text-xs font-black text-rose-700 mb-2 flex items-center gap-1.5">
+                        <span>☕ 當日休假／請假同仁（${leaveList.length} 人）</span>
+                    </h5>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">${leaveList.map(renderStaffCard).join('')}</div>
+                </div>`;
+            }
+            if (!resultsHtml) {
+                resultsHtml = `<div class="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs font-bold text-slate-500">此篩選條件下無符合的人員班別</div>`;
+            }
+            document.getElementById('lookupResultsContainer').innerHTML = resultsHtml;
+        }
+
+        // ==================== 日期假日及看診狀態維護檔 ====================
+        function openHolidayManageModal(day) {
+            if (!state.currentUser) {
+                showToast('請先登入人事號後維護假日及看診狀態', 'warning');
+                openAuthModal();
+                return;
+            }
+            if (!isSupervisor()) {
+                showToast('僅限三位授權主管（林莉娟、謝麗雯、蔡佩君）可維護假日及看診狀態', 'warning');
+                return;
+            }
+            const y = state.year;
+            const m = state.month;
+            const wdLabel = getWeekdayLabel(y, m, day);
+            const holKey = `${y}-${m}-${day}`;
+            const existing = (state.holidays || {})[holKey] || { label: '', color: 'bg-sky-600 text-white' };
+
+            editingHolidayContext = { year: y, month: m, day, holKey };
+            document.getElementById('holidayModalSubtitle').textContent = `日期：${y}年${m}月${day}日（星期${wdLabel}）`;
+            document.getElementById('holidayCustomLabelInput').value = existing.label || '';
+            document.getElementById('holidayColorSelect').value = existing.color || 'bg-sky-600 text-white';
+            openModal('holidayManageModal');
+        }
+
+        function selectPresetHoliday(label, color) {
+            document.getElementById('holidayCustomLabelInput').value = label;
+            document.getElementById('holidayColorSelect').value = color;
+        }
+
+        function saveHolidayForSelectedDate() {
+            if (!editingHolidayContext || !isSupervisor()) return;
+            const { year, month, day, holKey } = editingHolidayContext;
+            const label = document.getElementById('holidayCustomLabelInput').value.trim();
+            const color = document.getElementById('holidayColorSelect').value || 'bg-sky-600 text-white';
+
+            if (!state.holidays) state.holidays = {};
+            if (!label) {
+                delete state.holidays[holKey];
+            } else {
+                state.holidays[holKey] = { label, color };
+            }
+
+            saveState();
+            closeModal('holidayManageModal');
+            renderMainSchedule();
+            showToast(label
+                ? `已更新 ${year}年${month}月${day}日 狀態標記為「${label}」`
+                : `已清除 ${year}年${month}月${day}日 狀態標記`);
+        }
+
+        function clearHolidayForSelectedDate() {
+            if (!editingHolidayContext || !isSupervisor()) return;
+            const { year, month, day, holKey } = editingHolidayContext;
+            if (state.holidays) {
+                delete state.holidays[holKey];
+            }
+            saveState();
+            closeModal('holidayManageModal');
+            renderMainSchedule();
+            showToast(`已清除 ${year}年${month}月${day}日 假日／看診狀態標記`);
+        }
+
+        // ==================== 主管專屬：同仁人事號維護檔 ====================
+        function openStaffManageModal() {
+            if (!isSupervisor()) {
+                showToast('僅限三位授權主管檢視與維護人事號', 'error');
+                return;
+            }
+            document.getElementById('newStaffNameInput').value = '';
+            document.getElementById('newStaffNoInput').value = '';
+            renderStaffManageTable();
+            openModal('staffManageModal');
+        }
+
+        function renderStaffManageTable() {
+            const tbody = document.getElementById('staffManageList');
+            if (!tbody) return;
+            const orderedStaff = [
+                ...state.staff.filter(s => RESERVED_SUPERVISOR_NOS.has(String(s.staffNo).toUpperCase())),
+                ...state.staff.filter(s => !RESERVED_SUPERVISOR_NOS.has(String(s.staffNo).toUpperCase()))
+            ];
+            tbody.innerHTML = orderedStaff.map((s, idx) => {
+                const isReserved = RESERVED_SUPERVISOR_NOS.has(String(s.staffNo).toUpperCase());
+                const dispName = s.fullName || s.name;
+                return `<tr class="hover:bg-slate-50/80">
+                    <td class="px-4 py-3 font-bold text-slate-500">${idx + 1}</td>
+                    <td class="px-4 py-3 font-black text-slate-900">${dispName}</td>
+                    <td class="px-4 py-3 font-mono font-bold text-teal-700">
+                        <span>${s.staffNo}</span>
+                        ${isReserved ? `<span class="ml-2 inline-block px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 font-sans text-[11px] font-extrabold">主管</span>` : ''}
+                    </td>
+                    <td class="px-4 py-3 text-right">
+                        ${isReserved
+                            ? `<span class="text-slate-400 font-bold">系統保留</span>`
+                            : `<button type="button" onclick="deleteStaffMember('${s.id}')"
+                                class="px-3 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-600 font-extrabold transition">刪除</button>`
+                        }
+                    </td>
+                </tr>`;
+            }).join('');
+        }
+
+        function addNewStaffMember() {
+            if (!isSupervisor()) return;
+            const fullName = document.getElementById('newStaffNameInput').value.trim();
+            const staffNo = document.getElementById('newStaffNoInput').value.trim().toUpperCase();
+            if (!fullName || !staffNo) {
+                showToast('請完整填寫姓名與人事號', 'warning');
+                return;
+            }
+            if (state.staff.some(s => String(s.staffNo).toUpperCase() === staffNo)) {
+                showToast('此人事號已存在，請勿重複建檔', 'error');
+                return;
+            }
+            const shortName = fullName.length >= 2 ? fullName.slice(-2) : fullName;
+            const newId = 'S_' + Date.now();
+            state.staff.push({
+                id: newId,
+                staffNo,
+                name: shortName,
+                fullName,
+                position: `新增-${state.staff.length + 1}`,
+                role: 'staff'
+            });
+            saveState();
+            document.getElementById('newStaffNameInput').value = '';
+            document.getElementById('newStaffNoInput').value = '';
+            renderStaffManageTable();
+            renderMainSchedule();
+            showToast(`已新增同仁：${fullName}（${staffNo}）`);
+        }
+
+        function deleteStaffMember(staffId) {
+            if (!isSupervisor()) return;
+            const target = state.staff.find(s => s.id === staffId);
+            if (!target || RESERVED_SUPERVISOR_NOS.has(String(target.staffNo).toUpperCase())) return;
+            state.staff = state.staff.filter(s => s.id !== staffId);
+            saveState();
+            renderStaffManageTable();
+            renderMainSchedule();
+            showToast(`已移除同仁：${target.fullName || target.name}`);
+        }
+
+        // ==================== 主管專屬：班別代碼維護檔 ====================
+        function openShiftCodeManageModal() {
+            if (!isSupervisor()) {
+                showToast('僅限三位授權主管維護班別代碼', 'error');
+                return;
+            }
+            renderShiftCodeCards();
+            openModal('shiftCodeManageModal');
+        }
+
+        function renderShiftCodeCards() {
+            const grid = document.getElementById('shiftCodeCardsGrid');
+            if (!grid) return;
+            grid.innerHTML = state.shiftDefs.map((d, idx) => `
+                <div class="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm flex flex-col justify-between gap-2.5">
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <span class="font-black text-sm ${getShiftTextClass(d.code)}">${d.code}</span>
+                            <span class="text-slate-500 font-bold ml-1">（${d.label}）</span>
+                        </div>
+                        <button type="button" onclick="deleteShiftCode(${idx})" class="text-slate-400 hover:text-rose-600 p-1" title="刪除此班別">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+                        </button>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                        <input type="text" value="${d.start || ''}" placeholder="--:--"
+                            onchange="updateShiftDefTime(${idx}, 'start', this.value)"
+                            class="w-full px-2 py-1.5 rounded-lg border border-slate-200 text-center font-mono font-bold text-slate-700 focus:border-indigo-500 focus:outline-none">
+                        <span class="text-slate-400 font-bold">~</span>
+                        <input type="text" value="${d.end || ''}" placeholder="--:--"
+                            onchange="updateShiftDefTime(${idx}, 'end', this.value)"
+                            class="w-full px-2 py-1.5 rounded-lg border border-slate-200 text-center font-mono font-bold text-slate-700 focus:border-indigo-500 focus:outline-none">
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function updateShiftDefTime(idx, field, val) {
+            if (!state.shiftDefs[idx]) return;
+            state.shiftDefs[idx][field] = val.trim();
+            saveState();
+            showToast(`已更新 ${state.shiftDefs[idx].code} 上班時間`);
+        }
+
+        function addNewShiftCode() {
+            if (!isSupervisor()) return;
+            const code = document.getElementById('newShiftCodeInput').value.trim();
+            const label = document.getElementById('newShiftLabelInput').value.trim() || code;
+            const category = document.getElementById('newShiftCategorySelect').value;
+            const start = document.getElementById('newShiftStartInput').value.trim();
+            const end = document.getElementById('newShiftEndInput').value.trim();
+
+            if (!code) {
+                showToast('請輸入班別代號', 'warning');
+                return;
+            }
+            if (state.shiftDefs.some(d => d.code === code)) {
+                showToast('此班別代號已存在', 'error');
+                return;
+            }
+            state.shiftDefs.push({ code, label, category, start, end });
+            saveState();
+            document.getElementById('newShiftCodeInput').value = '';
+            document.getElementById('newShiftLabelInput').value = '';
+            document.getElementById('newShiftStartInput').value = '';
+            document.getElementById('newShiftEndInput').value = '';
+            renderShiftCodeCards();
+            renderMainSchedule();
+            showToast(`已新增班別「${code}」並同步全系統`);
+        }
+
+        function deleteShiftCode(idx) {
+            if (!isSupervisor()) return;
+            const removed = state.shiftDefs.splice(idx, 1)[0];
+            saveState();
+            renderShiftCodeCards();
+            renderMainSchedule();
+            if (removed) showToast(`已刪除班別代碼：${removed.code}`);
+        }
+
+        // ==================== 七欄式異動歷史紀錄檔 ====================
+        function toggleLogsFullscreen() {
+            const modal = document.getElementById('logsModal');
+            const btn = document.getElementById('logsFullscreenBtn');
+            if (!modal || !btn) return;
+            const isFs = modal.classList.toggle('logs-fullscreen');
+            btn.innerHTML = isFs ? '<span>🗗 退出全螢幕</span>' : '<span>⛶ 全螢幕顯示</span>';
+        }
+
+        function openLogsModal() {
+            if (!state.currentUser) {
+                showToast('請先登入人事號後查閱異動紀錄檔', 'warning');
+                handleAuthButtonClick();
+                return;
+            }
+            const badge = document.getElementById('logsScopeBadge');
+            const clearBtn = document.getElementById('clearAllLogsBtn');
+            const helpWrap = document.getElementById('logsFilterHelpWrap');
+            const allPendingWrap = document.getElementById('logsFilterAllStaffPendingWrap');
+            const monthLabel = document.getElementById('logsFilterMonthLabel');
+            const pendingCb = document.getElementById('logsFilterPendingHr');
+            const viewAllCb = document.getElementById('logsFilterViewAllStaff');
+            const helpCb = document.getElementById('logsFilterHelpRequested');
+            const allPendingCb = document.getElementById('logsFilterAllStaffPending');
+
+            if (monthLabel) {
+                monthLabel.textContent = `僅顯示 ${state.year}年${state.month}月`;
+            }
+
+            // 預設勾選「僅顯示『自己尚未完成行政排班系統更改』」，並預設不勾選「查看所有同仁的異動記錄」與「所有同仁尚未完成行政排班系統更改」
+            if (pendingCb) pendingCb.checked = true;
+            if (viewAllCb) viewAllCb.checked = false;
+            if (allPendingCb) allPendingCb.checked = false;
+
+            const pureUserName = stripPositionPrefix(state.currentUser.fullName || state.currentUser.name);
+
+            if (isSupervisor()) {
+                badge.textContent = `主管稽核視角（${pureUserName}）`;
+                clearBtn.classList.remove('hidden');
+                if (helpWrap) helpWrap.classList.remove('hidden');
+                if (allPendingWrap) allPendingWrap.classList.remove('hidden');
+                // 主管開啟畫面時，預設同時打勾「僅顯示『自己尚未完成行政系統更改』」與「主管待辦：委託主管協助（尚未完成）」
+                if (helpCb) helpCb.checked = true;
+            } else {
+                badge.textContent = `個人異動紀錄視角（${pureUserName}）`;
+                clearBtn.classList.add('hidden');
+                if (helpWrap) helpWrap.classList.add('hidden');
+                if (allPendingWrap) allPendingWrap.classList.add('hidden');
+                if (helpCb) helpCb.checked = false;
+            }
+            renderLogsTable();
+            openModal('logsModal');
+        }
+
+        function setLogsQuickRange(range) {
+            logsQuickRange = range;
+            const startEl = document.getElementById('logsStartDate');
+            const endEl = document.getElementById('logsEndDate');
+            const pad = n => String(n).padStart(2, '0');
+            const fmtDate = (dt) => `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+
+            if (range === 'all') {
+                if (startEl) startEl.value = '';
+                if (endEl) endEl.value = '';
+            } else if (range === '7d') {
+                const now = new Date();
+                const past = new Date(now.getTime() - 6 * 86400000);
+                if (startEl) startEl.value = fmtDate(past);
+                if (endEl) endEl.value = fmtDate(now);
+            } else if (range === '30d') {
+                const now = new Date();
+                const past = new Date(now.getTime() - 29 * 86400000);
+                if (startEl) startEl.value = fmtDate(past);
+                if (endEl) endEl.value = fmtDate(now);
+            }
+            updateLogsQuickButtonsUI();
+            renderLogsTable();
+        }
+
+        function onLogsCustomDateChange() {
+            logsQuickRange = 'custom';
+            updateLogsQuickButtonsUI();
+            renderLogsTable();
+        }
+
+        function updateLogsQuickButtonsUI() {
+            const activeCls = 'px-3 py-1.5 rounded-xl bg-slate-800 text-white font-extrabold transition';
+            const normalCls = 'px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-extrabold transition';
+            const btnAll = document.getElementById('logsQuickAllBtn');
+            const btn7 = document.getElementById('logsQuick7Btn');
+            const btn30 = document.getElementById('logsQuick30Btn');
+            if (btnAll) btnAll.className = logsQuickRange === 'all' ? activeCls : normalCls;
+            if (btn7) btn7.className = logsQuickRange === '7d' ? activeCls : normalCls;
+            if (btn30) btn30.className = logsQuickRange === '30d' ? activeCls : normalCls;
+        }
+
+        function clearAllAuditLogs() {
+            if (!isSupervisor()) return;
+            state.logs = [];
+            saveState();
+            renderLogsTable();
+            updateAuthUI();
+            showToast('已清除全部異動紀錄');
+        }
+
+        function getFilteredLogsList() {
+            const kw = (document.getElementById('logsSearchInput')?.value || '').trim().toLowerCase();
+            const onlyCurrentMonth = !!document.getElementById('logsFilterCurrentMonth')?.checked;
+            const onlyMyPendingHr = !!document.getElementById('logsFilterPendingHr')?.checked;
+            const viewAllStaff = !!document.getElementById('logsFilterViewAllStaff')?.checked;
+            const onlyHelpReq = !!document.getElementById('logsFilterHelpRequested')?.checked;
+            const onlyAllStaffPending = isSupervisor() && !!document.getElementById('logsFilterAllStaffPending')?.checked;
+            const startD = document.getElementById('logsStartDate')?.value || '';
+            const endD = document.getElementById('logsEndDate')?.value || '';
+            const currentYmPrefix = `${state.year}-${String(state.month).padStart(2, '0')}`;
+
+            const myId = state.currentUser?.id || '';
+            const myFull = state.currentUser?.fullName || '';
+            const myShort = state.currentUser?.name || '';
+
+            const isTargetMe = (log) => {
+                if (!state.currentUser) return false;
+                return log.targetId === myId ||
+                    (myFull && log.targetName && log.targetName.includes(myFull)) ||
+                    (myShort && log.targetName && log.targetName.includes(myShort));
+            };
+
+            // 1. 範圍過濾：若勾選「查看所有同仁的異動記錄」、「所有同仁尚未完成行政排班系統更改」或主管勾選「主管待辦：委託主管協助」，開放檢視全組相關紀錄
+            const scopeLogs = (state.logs || []).filter(log => {
+                if (viewAllStaff || onlyAllStaffPending || (isSupervisor() && onlyHelpReq)) {
+                    return true;
+                }
+                return isTargetMe(log);
+            });
+
+            const filtered = scopeLogs.filter(log => {
+                // 勾選條件 1：僅顯示當前年月（依排班異動日期 YYYY-MM 篩選）
+                if (onlyCurrentMonth && !(log.date && log.date.startsWith(currentYmPrefix))) {
+                    return false;
+                }
+
+                const isUnfinished = (log.hrStatus === 'pending' || log.hrStatus === 'help_requested');
+
+                // 勾選條件：主管專屬「所有同仁尚未完成行政排班系統更改」
+                if (onlyAllStaffPending) {
+                    if (!isUnfinished) return false;
+                } else if (onlyMyPendingHr && onlyHelpReq) {
+                    // 主管預設同時勾選「自己尚未完成」與「主管待辦：委託主管協助」時，兩者聯集顯示（自己未完成 OR 委託主管未完成）
+                    const matchMyPending = isUnfinished && isTargetMe(log);
+                    const matchHelpReq = (log.hrStatus === 'help_requested');
+                    if (!matchMyPending && !matchHelpReq) return false;
+                } else if (onlyMyPendingHr) {
+                    // 勾選條件 2：僅顯示「自己尚未完成行政排班系統更改」（預設打勾）
+                    if (!isUnfinished || !isTargetMe(log)) return false;
+                } else if (onlyHelpReq) {
+                    // 僅勾選「主管待辦：委託主管協助（尚未完成）」
+                    if (log.hrStatus !== 'help_requested') return false;
+                }
+
+                // 操作日期區間（依操作異動時間 timestamp 的 YYYY-MM-DD 篩選）
+                const opDate = String(log.timestamp || '').slice(0, 10);
+                if (startD && opDate < startD) return false;
+                if (endD && opDate > endD) return false;
+
+                // 關鍵字搜尋
+                if (kw) {
+                    const hay = `${log.timestamp} ${log.operator} ${log.date} ${log.targetName} ${log.oldShift} ${log.newShift} ${log.detail} ${log.hrConfirmedBy || ''}`.toLowerCase();
+                    if (!hay.includes(kw)) return false;
+                }
+                return true;
+            });
+
+            return { scopeLogs, filtered };
+        }
+
+        function formatLogDetailForDisplay(log) {
+            let clean = stripPositionPrefix(log.detail || '');
+            const selfName = stripPositionPrefix(log.targetName || '');
+
+            // 1. 相容新格式「雙向調班(A 班別1 與B 班別2 互換)」：確保該列主詞永遠與該列「班表對象」一致
+            const newPattern = /^雙向調班\(([^\s]+)\s+([^\s]+)\s+與([^\s)]+)\s+([^\s)]+)\s+互換\)(.*)$/;
+            const nm = clean.match(newPattern);
+            if (nm && selfName) {
+                const name1 = nm[1];
+                const shift1 = nm[2];
+                const name2 = nm[3];
+                const shift2 = nm[4];
+                const suffix = nm[5] || '';
+                if (name2 === selfName && name1 !== selfName) {
+                    return `雙向調班(${name2} ${shift2} 與${name1} ${shift1} 互換)${suffix}`;
+                }
+            }
+
+            // 2. 若為舊格式「雙向調班（與 賴冠汝 互換）」或「雙向調班連動（與 李文雄 互換）」，自動轉換為「雙向調班(本人 原班 與對方 新班 互換)」呈現
+            const oldPattern = /^雙向調班(?:連動)?[（(]與\s*([^\s）)]+)\s*互換[）)](.*)$/;
+            const m = clean.match(oldPattern);
+            if (m) {
+                const otherName = stripPositionPrefix(m[1] || '');
+                const suffix = m[2] || '';
+                return `雙向調班(${selfName} ${log.oldShift || '空白'} 與${otherName} ${log.newShift || '空白'} 互換)${suffix}`;
+            }
+            return clean;
+        }
+
+        function renderLogsTable() {
+            const tbody = document.getElementById('logsTableBody');
+            const summaryEl = document.getElementById('logsCountSummary');
+            if (!tbody) return;
+
+            const { scopeLogs, filtered } = getFilteredLogsList();
+
+            if (summaryEl) {
+                summaryEl.textContent = `顯示 ${filtered.length} 筆 / 共 ${scopeLogs.length} 筆異動紀錄`;
+            }
+
+            if (filtered.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="7" class="px-4 py-10 text-center text-slate-400 font-bold">目前篩選條件下尚無任何班表異動紀錄</td></tr>`;
+                return;
+            }
+
+            tbody.innerHTML = filtered.map(log => {
+                const shortTime = String(log.timestamp || '').slice(0, 16);
+                const cleanOperator = stripPositionPrefix(log.operator);
+                const cleanTargetName = stripPositionPrefix(log.targetName);
+                const cleanDetail = formatLogDetailForDisplay(log);
+                let statusCellHtml = '';
+
+                if (log.hrStatus === 'confirmed') {
+                    const who = stripPositionPrefix(log.hrConfirmedBy || log.operator || '');
+                    const when = log.hrConfirmedAt ? ` · ${log.hrConfirmedAt}` : '';
+                    statusCellHtml = `
+                        <div class="flex flex-col items-center justify-center gap-1">
+                            <span class="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-400 text-emerald-700 font-extrabold text-[11px]">
+                                ✓ 已完成更改
+                            </span>
+                            <span class="text-[11px] font-bold text-emerald-700 whitespace-nowrap">${who}${when} 完成確認</span>
+                        </div>
+                    `;
+                } else if (log.hrStatus === 'help_requested') {
+                    const canApproveHelp = isSupervisor();
+                    statusCellHtml = `
+                        <div class="flex flex-col items-center justify-center gap-1.5">
+                            <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-rose-50 border border-rose-300 text-rose-600 font-black text-[11px]">
+                                委託主管更改班別，尚未確認
+                            </span>
+                            ${canApproveHelp ? `
+                                <button type="button" onclick="confirmSingleLogHrDone('${log.id}')"
+                                    class="px-3 py-1 rounded-full bg-[#059669] hover:bg-emerald-700 text-white font-extrabold text-[11px] shadow-sm transition">
+                                    ✓ 確認已完成改班
+                                </button>
+                            ` : `
+                                <button type="button" disabled title="此筆為委託主管更改班別，僅限授權主管（林莉娟、謝麗雯、蔡佩君）可點擊確認"
+                                    class="px-3 py-1 rounded-full bg-slate-200 border border-slate-300 text-slate-400 font-extrabold text-[11px] cursor-not-allowed select-none">
+                                    ✓ 確認已完成改班（限主管確認）
+                                </button>
+                            `}
+                        </div>
+                    `;
+                } else if (log.hrStatus === 'pending' || log.requireHrConfirm) {
+                    statusCellHtml = `
+                        <div class="flex flex-col items-center justify-center gap-1.5">
+                            <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-rose-50 border border-rose-300 text-rose-600 font-black text-[11px]">
+                                尚未確認
+                            </span>
+                            <button type="button" onclick="confirmSingleLogHrDone('${log.id}')"
+                                class="px-3 py-1 rounded-full bg-[#059669] hover:bg-emerald-700 text-white font-extrabold text-[11px] shadow-sm transition">
+                                ✓ 確認已完成改班
+                            </button>
+                        </div>
+                    `;
+                } else {
+                    const cleanOp = String(cleanOperator || '').replace(/\s*\([^)]+\)$/, '');
+                    const who = stripPositionPrefix(log.hrConfirmedBy) || cleanOp || '';
+                    let when = log.hrConfirmedAt || '';
+                    if (!when && log.timestamp) {
+                        const m = String(log.timestamp).match(/^(\d{4})-(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})/);
+                        if (m) when = `${parseInt(m[1], 10) - 1911}/${m[2]}`;
+                    }
+                    statusCellHtml = `
+                        <div class="flex flex-col items-center justify-center gap-1">
+                            <span class="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-400 text-emerald-700 font-extrabold text-[11px]">
+                                ✓ 已完成更改
+                            </span>
+                            <span class="text-[11px] font-bold text-emerald-700 whitespace-nowrap">${who}${when ? ' · ' + when : ''} 完成確認</span>
+                        </div>
+                    `;
+                }
+
+                return `<tr class="hover:bg-slate-50/80 transition">
+                    <td class="px-4 py-3 font-mono text-slate-600 whitespace-nowrap">${shortTime}</td>
+                    <td class="px-4 py-3 font-extrabold text-slate-900 whitespace-nowrap">${cleanOperator}</td>
+                    <td class="px-4 py-3 font-bold text-slate-800 whitespace-nowrap">${cleanTargetName}</td>
+                    <td class="px-4 py-3 font-mono font-bold text-slate-700 whitespace-nowrap">${log.date}</td>
+                    <td class="px-4 py-3 whitespace-nowrap font-black">
+                        <span class="${getShiftTextClass(log.oldShift)}">${log.oldShift}</span>
+                        <span class="text-slate-400 mx-1">→</span>
+                        <span class="${getShiftTextClass(log.newShift)}">${log.newShift}</span>
+                    </td>
+                    <td class="px-4 py-3 text-slate-700 font-bold">${cleanDetail}</td>
+                    <td class="px-4 py-3 text-center whitespace-nowrap">${statusCellHtml}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        function exportLogsToExcel() {
+            const { filtered } = getFilteredLogsList();
+            if (filtered.length === 0) {
+                showToast('目前無可匯出的異動紀錄', 'warning');
+                return;
+            }
+            const aoa = [
+                ['異動時間', '操作人員', '班表對象', '異動日期', '原班別', '新班別', '異動原因 / 備註', '行政排班系統更改狀態']
+            ];
+            filtered.forEach(log => {
+                let hrText = '已完成更改';
+                if (log.hrStatus === 'confirmed') {
+                    hrText = `已完成更改（${stripPositionPrefix(log.hrConfirmedBy || '')} ${log.hrConfirmedAt || ''} 完成確認）`;
+                } else if (log.hrStatus === 'help_requested') {
+                    hrText = '委託主管更改班別，尚未確認';
+                } else if (log.hrStatus === 'pending' || log.requireHrConfirm) {
+                    hrText = '尚未確認';
+                }
+                aoa.push([
+                    log.timestamp,
+                    stripPositionPrefix(log.operator),
+                    stripPositionPrefix(log.targetName),
+                    log.date,
+                    log.oldShift,
+                    log.newShift,
+                    formatLogDetailForDisplay(log),
+                    hrText
+                ]);
+            });
+            const ws = XLSX.utils.aoa_to_sheet(aoa);
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, ws, '班表異動歷史紀錄');
+            XLSX.writeFile(wb, `醫療服務組班表異動紀錄_${state.year}年${state.month}月.xlsx`);
+            showToast('已匯出班表異動歷史紀錄 Excel');
+        }
+
+        // ==================== 清空整月班表 ====================
+        function openClearMonthModal() {
+            if (!isSupervisor()) {
+                showToast('僅限授權主管執行清空整月班表', 'error');
+                return;
+            }
+            document.getElementById('clearMonthSubtitle').textContent =
+                `將清空 ${state.year}年${state.month}月 全組 ${state.staff.length} 位同仁的所有班別`;
+            openModal('clearMonthModal');
+        }
+
+        function confirmClearCurrentMonth() {
+            if (!isSupervisor()) return;
+            const ymKey = `${state.year}-${state.month}`;
+            const pureOpName = getStaffPureName(state.currentUser);
+            state.schedules[ymKey] = {};
+            state.staff.forEach(s => {
+                state.schedules[ymKey][s.id] = {};
+            });
+            state.logs.unshift({
+                id: 'LOG_CLR_' + Date.now(),
+                timestamp: formatNowTimestamp(),
+                operator: pureOpName,
+                date: `${state.year}-${String(state.month).padStart(2, '0')}-01`,
+                targetId: 'ALL',
+                targetName: `全組 ${state.staff.length} 人`,
+                oldShift: '整月班表',
+                newShift: '已清空',
+                detail: `主管執行清空 ${state.year}年${state.month}月 整月排班資料`,
+                hrStatus: 'confirmed',
+                hrConfirmedBy: pureOpName,
+                hrConfirmedAt: formatRocTimestamp()
+            });
+            saveState();
+            closeModal('clearMonthModal');
+            renderMainSchedule();
+            showToast(`已清空 ${state.year}年${state.month}月 整月排班資料`);
+        }
+
+        // ==================== Excel 標準範本下載、匯入解析與整月匯出 ====================
+        function openExcelImportModal() {
+            if (!isSupervisor()) {
+                showToast('僅限授權主管匯入 Excel 排班表', 'error');
+                return;
+            }
+            document.getElementById('importTargetYearSelect').value = String(state.year);
+            document.getElementById('importTargetMonthSelect').value = String(state.month);
+            document.getElementById('excelFileInput').value = '';
+            document.getElementById('selectedExcelFileName').textContent = '尚未選擇檔案';
+            document.getElementById('excelImportPreview').classList.add('hidden');
+            document.getElementById('confirmApplyExcelBtn').disabled = true;
+            parsedExcelImportData = null;
+            updateImportModalContext();
+            openModal('excelImportModal');
+        }
+
+        function updateImportModalContext() {
+            const y = parseInt(document.getElementById('importTargetYearSelect').value, 10);
+            const m = parseInt(document.getElementById('importTargetMonthSelect').value, 10);
+            document.getElementById('importModalDaysCount').textContent = String(getDaysInMonth(y, m));
+            document.getElementById('importModalStaffCount').textContent = String(state.staff.length);
+        }
+
+        function downloadStandardImportTemplate() {
+            const y = parseInt(document.getElementById('importTargetYearSelect').value, 10);
+            const m = parseInt(document.getElementById('importTargetMonthSelect').value, 10);
+            const days = getDaysInMonth(y, m);
+            const ymKey = `${y}-${m}`;
+            ensureMonthScheduleLoaded(y, m);
+            const monthData = state.schedules[ymKey] || {};
+
+            const rowHeader1 = ['休六天數', '休日天數', '班別', '姓名'];
+            const rowHeader2 = ['', '', '', ''];
+            for (let d = 1; d <= days; d++) {
+                rowHeader1.push(d);
+                rowHeader2.push(getWeekdayLabel(y, m, d));
+            }
+            rowHeader1.push('休假天數', '小夜天數', '上六小夜', '上日小夜');
+            rowHeader2.push('', '', '', '');
+
+            const aoa = [rowHeader1, rowHeader2];
+            state.staff.forEach(p => {
+                const stats = getPersonMonthlyStats(p, monthData, days, y, m);
+                const r = [stats.satOffDisp, stats.sunOffDisp, p.position, p.name];
+                for (let d = 1; d <= days; d++) {
+                    r.push(monthData[p.id]?.[d]?.shift || '');
+                }
+                r.push(stats.leaveDisp, stats.nightDisp, stats.satNightDisp, stats.sunNightDisp);
+                aoa.push(r);
+            });
+
+            const ws = XLSX.utils.aoa_to_sheet(aoa);
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, ws, `${y}年${m}月班表`);
+            XLSX.writeFile(wb, `醫療服務組標準匯入範本_${y}年${m}月.xlsx`);
+            showToast(`已下載 ${y}年${m}月 標準匯入範本`);
+        }
+
+        function handleExcelFileSelect(event) {
+            const file = event.target.files?.[0];
+            if (!file) return;
+            document.getElementById('selectedExcelFileName').textContent = file.name;
+
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                try {
+                    const data = new Uint8Array(e.target.result);
+                    const wb = XLSX.read(data, { type: 'array' });
+                    const sheet = wb.Sheets[wb.SheetNames[0]];
+                    const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+
+                    let headerRowIdx = -1;
+                    let nameColIdx = -1;
+                    let day1ColIdx = -1;
+
+                    for (let r = 0; r < Math.min(rows.length, 10); r++) {
+                        const row = rows[r].map(v => String(v).trim());
+                        const nIdx = row.findIndex(c => c === '姓名');
+                        const d1Idx = row.findIndex(c => c === '1' || c === '1日');
+                        if (nIdx !== -1 && d1Idx !== -1) {
+                            headerRowIdx = r;
+                            nameColIdx = nIdx;
+                            day1ColIdx = d1Idx;
+                            break;
+                        }
+                    }
+
+                    if (headerRowIdx === -1) {
+                        showToast('無法辨識表頭（需包含「姓名」與日期「1」欄位），建議下載標準匯入範本', 'error');
+                        return;
+                    }
+
+                    const targetY = parseInt(document.getElementById('importTargetYearSelect').value, 10);
+                    const targetM = parseInt(document.getElementById('importTargetMonthSelect').value, 10);
+                    const maxDays = getDaysInMonth(targetY, targetM);
+
+                    const importedMap = {};
+                    const matchedSummaries = [];
+                    let matchedCount = 0;
+
+                    for (let r = headerRowIdx + 1; r < rows.length; r++) {
+                        const rawName = String(rows[r][nameColIdx] || '').trim();
+                        if (!rawName) continue;
+                        const person = state.staff.find(s => s.name === rawName || s.fullName === rawName || (s.fullName && s.fullName.endsWith(rawName)));
+                        if (!person) continue;
+
+                        matchedCount++;
+                        importedMap[person.id] = {};
+                        const sampleShifts = [];
+                        for (let d = 1; d <= maxDays; d++) {
+                            const val = String(rows[r][day1ColIdx + (d - 1)] || '').trim();
+                            importedMap[person.id][d] = {
+                                shift: val,
+                                overtime: false,
+                                temp: false,
+                                addHours: 0,
+                                borrowHours: 0,
+                                annualBorrowHours: 0,
+                                note: ''
+                            };
+                            if (d <= 5 && val) sampleShifts.push(`${d}日:${val}`);
+                        }
+                        matchedSummaries.push(`${person.position} ${person.fullName || person.name}（${sampleShifts.join('、')}...）`);
+                    }
+
+                    parsedExcelImportData = { targetY, targetM, importedMap, fileName: file.name };
+                    document.getElementById('excelMatchedBadge').textContent = `已匹配 ${matchedCount} / ${state.staff.length} 人`;
+                    document.getElementById('excelImportPreviewList').innerHTML = matchedSummaries.join('<br>') || '未匹配到同仁姓名列';
+                    document.getElementById('excelImportPreview').classList.remove('hidden');
+                    document.getElementById('confirmApplyExcelBtn').disabled = matchedCount === 0;
+                } catch (err) {
+                    console.error(err);
+                    showToast('Excel 解析失敗，請確認檔案格式為 .xlsx 或 .xls', 'error');
+                }
+            };
+            reader.readAsArrayBuffer(file);
+        }
+
+        function applyParsedExcelImport() {
+            if (!parsedExcelImportData || !isSupervisor()) return;
+            const { targetY, targetM, importedMap, fileName } = parsedExcelImportData;
+            const ymKey = `${targetY}-${targetM}`;
+            const pureOpName = getStaffPureName(state.currentUser);
+            state.schedules[ymKey] = importedMap;
+            state.year = targetY;
+            state.month = targetM;
+            document.getElementById('mainYearSelect').value = String(targetY);
+            document.getElementById('mainMonthSelect').value = String(targetM);
+
+            state.logs.unshift({
+                id: 'LOG_IMP_' + Date.now(),
+                timestamp: formatNowTimestamp(),
+                operator: pureOpName,
+                date: `${targetY}-${String(targetM).padStart(2, '0')}-01`,
+                targetId: 'IMPORT',
+                targetName: `全組 ${Object.keys(importedMap).length} 人`,
+                oldShift: '原班表',
+                newShift: 'Excel 匯入',
+                detail: `匯入排班檔案「${fileName}」並同步雲端`,
+                hrStatus: 'confirmed',
+                hrConfirmedBy: pureOpName,
+                hrConfirmedAt: formatRocTimestamp()
+            });
+
+            saveState();
+            closeModal('excelImportModal');
+            updateAuthUI();
+            renderMainSchedule();
+            showToast(`已成功匯入 ${targetY}年${targetM}月 班表並完成雲端同步`);
+        }
+
+        function exportScheduleToExcel() {
+            if (!state.currentUser) {
+                showToast('請先登入人事號後匯出 Excel 班表', 'warning');
+                openAuthModal();
+                return;
+            }
+            const y = state.year;
+            const m = state.month;
+            const days = getDaysInMonth(y, m);
+            const ymKey = `${y}-${m}`;
+            ensureMonthScheduleLoaded(y, m);
+            const monthData = state.schedules[ymKey] || {};
+
+            const rowHeader1 = ['休六天數', '休日天數', '班別', '姓名'];
+            const rowHeader2 = ['', '', '', ''];
+            for (let d = 1; d <= days; d++) {
+                rowHeader1.push(d);
+                rowHeader2.push(getWeekdayLabel(y, m, d));
+            }
+            rowHeader1.push('休假天數', '小夜天數', '上六小夜', '上日小夜');
+            rowHeader2.push('', '', '', '');
+
+            const aoa = [rowHeader1, rowHeader2];
+            state.staff.forEach(p => {
+                const stats = getPersonMonthlyStats(p, monthData, days, y, m);
+                const r = [stats.satOffDisp, stats.sunOffDisp, p.position, p.name];
+                for (let d = 1; d <= days; d++) {
+                    r.push(monthData[p.id]?.[d]?.shift || '');
+                }
+                r.push(stats.leaveDisp, stats.nightDisp, stats.satNightDisp, stats.sunNightDisp);
+                aoa.push(r);
+            });
+
+            const ws = XLSX.utils.aoa_to_sheet(aoa);
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, ws, `${y}年${m}月班表`);
+            XLSX.writeFile(wb, `醫療服務組智慧雲端班表_${y}年${m}月.xlsx`);
+            showToast(`已匯出 ${y}年${m}月 班表 Excel 檔案`);
+        }
+
+        // ==================== 初始化啟動 ====================
+        document.addEventListener('click', () => {
+            const menu = document.getElementById('supervisorDropdownMenu');
+            if (menu && !menu.classList.contains('hidden')) {
+                menu.classList.add('hidden');
+            }
+        });
+
+        window.addEventListener('DOMContentLoaded', async () => {
+            loadState();
+            state.year = state.defaultYear || 2027;
+            state.month = state.defaultMonth || 1;
+            const yearSel = document.getElementById('mainYearSelect');
+            const monthSel = document.getElementById('mainMonthSelect');
+            if (yearSel) yearSel.value = String(state.year);
+            if (monthSel) monthSel.value = String(state.month);
+            refreshLastSyncTimeDisplay();
+            updateAuthUI();
+            renderMainSchedule();
+            checkAndShowLoginPendingModal();
+
+            await pullStateFromCloud({ silent: true, isInitial: true });
+            setInterval(() => {
+                pullStateFromCloud({ silent: true, isInitial: false });
+            }, 10000);
+        });
+    </script>
+</body>
+</html>
