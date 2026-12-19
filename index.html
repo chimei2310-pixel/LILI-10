@@ -140,6 +140,7 @@
             max-height: 100vh !important;
             height: 100vh !important;
             border-radius: 0 !important;
+            overflow-y: auto !important;
         }
         /* 彈窗淡入動畫 */
         @keyframes modalPop {
@@ -771,16 +772,16 @@
 
     <!-- ==================== 彈窗 7：七欄式班表異動歷史紀錄檔 ==================== -->
     <div id="logsModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
-        <div id="logsModalBox" class="bg-white rounded-2xl shadow-2xl max-w-6xl w-full overflow-hidden animate-modal max-h-[94vh] flex flex-col">
+        <div id="logsModalBox" class="bg-white rounded-2xl shadow-2xl max-w-6xl w-full animate-modal max-h-[94vh] flex flex-col overflow-y-auto">
             <!-- 深藍黑頂部標題列 -->
-            <div class="bg-[#0f172a] px-5 py-3.5 flex items-center justify-between text-white shrink-0">
-                <div class="flex items-center gap-3">
+            <div class="bg-[#0f172a] px-5 py-3.5 flex items-center justify-between gap-2 text-white shrink-0">
+                <div class="flex items-center gap-3 min-w-0">
                     <div class="w-10 h-10 rounded-full bg-amber-500/15 border border-amber-400/50 flex items-center justify-center text-amber-400 shrink-0">
                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>
                         </svg>
                     </div>
-                    <div>
+                    <div class="min-w-0">
                         <div class="flex items-center gap-2.5 flex-wrap">
                             <h3 class="font-black text-base sm:text-lg tracking-wide">班表異動歷史紀錄檔</h3>
                             <span id="logsScopeBadge" class="px-3 py-0.5 rounded-full bg-emerald-600/30 text-emerald-300 border border-emerald-400/40 text-xs font-extrabold">主管全組稽核視角（全部 19 人歷程）</span>
@@ -788,12 +789,12 @@
                         <p class="text-xs text-slate-300 mt-0.5">完整記錄調班時間、操作人事號、班別變化與行政排班系統更改狀態</p>
                     </div>
                 </div>
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-2 shrink-0">
                     <button type="button" id="logsFullscreenBtn" onclick="toggleLogsFullscreen()"
-                        class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-extrabold text-xs flex items-center gap-1.5 transition">
+                        class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-extrabold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 transition">
                         <span>⛶ 全螢幕顯示</span>
                     </button>
-                    <button type="button" onclick="closeModal('logsModal')" class="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 transition">
+                    <button type="button" onclick="closeModal('logsModal')" class="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 transition shrink-0">
                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 18L18 6M6 6l12 12"/></svg>
                     </button>
                 </div>
@@ -884,7 +885,7 @@
             </div>
 
             <!-- 7 欄式異動紀錄表格 -->
-            <div class="p-4 overflow-y-auto flex-1 bg-white">
+            <div class="p-4 sm:overflow-y-auto flex-1 min-h-[300px] bg-white">
                 <div class="border border-slate-200 rounded-2xl overflow-x-auto">
                     <table class="w-full text-left text-xs border-collapse">
                         <thead class="bg-slate-50 border-b border-slate-200 text-slate-700 font-extrabold">
