@@ -3026,11 +3026,15 @@
                     `;
                 }
             } else {
-                const prefix = isShiftChanged ? (reasonCat ? `[${reasonCat}] ` : '') : '狀態備註更新・';
                 const logIdSingle = 'LOG_' + Date.now() + '_S';
                 if (isShiftChanged) latestCreatedLogIds = [logIdSingle];
                 const simpleActor = getStaffPureName(state.currentUser);
                 const personPureName = getStaffPureName(person);
+                const finalDetail = isShiftChanged
+                    ? (noteTags.length
+                        ? `變更班別${oldShift || '空白'}→${newShift || '空白'}｜${noteTags.join('、')}`
+                        : `變更班別${oldShift || '空白'}→${newShift || '空白'}`)
+                    : `狀態備註更新・${noteTags.length ? noteTags.join('、') : clearedDetailText}`;
 
                 state.logs.unshift({
                     id: logIdSingle,
@@ -3041,7 +3045,7 @@
                     targetName: personPureName,
                     oldShift: oldShift || '空白',
                     newShift: newShift || '空白',
-                    detail: prefix + (noteTags.length ? noteTags.join('、') : clearedDetailText),
+                    detail: finalDetail,
                     requireHrConfirm: isShiftChanged,
                     hrStatus: isShiftChanged ? 'pending' : 'note_done',
                     hrConfirmedBy: isShiftChanged ? '' : simpleActor,
@@ -3786,6 +3790,11 @@
                 const suffix = m[2] || '';
                 return `雙向調班(${selfName} ${log.oldShift || '空白'} 與${otherName} ${log.newShift || '空白'} 互換)${suffix}`;
             }
+
+            // 3. 將舊格式「[調班] 無特殊備註（全部清除）」自動修正顯示為「變更班別V→喪假」
+            if (/^\[[^\]]+\]\s*無特殊備註（全部清除）$/.test(clean) && log.oldShift !== log.newShift) {
+                return `變更班別${log.oldShift || '空白'}→${log.newShift || '空白'}`;
+            }
             return clean;
         }
 
@@ -3982,51 +3991,49 @@
         }
 
         function updateImportModalContext() {
-            const y = parseInt(document.getElementById('importTargetYearSelect').value, 10);
-            const m = parseInt(document.getElementById('importTargetMonthSelect').value, 10);
-            document.getElementById('importModalDaysCount').textContent = String(getDaysInMonth(y, m));
+            const ty = parseInt(document.getElementById('importTargetYearSelect').value, 10);
+            const tm = parseInt(document.getElementById('importTargetMonthSelect').value, 10);
+            document.getElementById('importModalDaysCount').textContent = String(getDaysInMonth(ty, tm));
             document.getElementById('importModalStaffCount').textContent = String(state.staff.length);
         }
 
         function downloadStandardImportTemplate() {
-            const y = parseInt(document.getElementById('importTargetYearSelect').value, 10);
-            const m = parseInt(document.getElementById('importTargetMonthSelect').value, 10);
-            const days = getDaysInMonth(y, m);
-            const ymKey = `${y}-${m}`;
-            ensureMonthScheduleLoaded(y, m);
-            const monthData = state.schedules[ymKey] || {};
+            const ty = parseInt(document.getElementById('importTargetYearSelect').value, 10);
+            const tm = parseInt(document.getElementById('importTargetMonthSelect').value, 10);
+            const days = getDaysInMonth(ty, tm);
 
-            const rowHeader1 = ['休六天數', '休日天數', '班別', '姓名'];
-            const rowHeader2 = ['', '', '', ''];
+            const titleRow = [`${ty - 1911}年${tm}月醫療服務組班表（標準匯入範本）`];
+            const headerRow = ['休六天數', '休日天數', '班別', '姓名'];
+            const wdRow = ['', '', '', ''];
             for (let d = 1; d <= days; d++) {
-                rowHeader1.push(d);
-                rowHeader2.push(getWeekdayLabel(y, m, d));
+                headerRow.push(d);
+                wdRow.push(getWeekdayLabel(ty, tm, d));
             }
-            rowHeader1.push('休假天數', '小夜天數', '上六小夜', '上日小夜');
-            rowHeader2.push('', '', '', '');
+            headerRow.push('休假天數', '小夜天數', '上六小夜', '上日小夜');
 
-            const aoa = [rowHeader1, rowHeader2];
+            const aoa = [titleRow, headerRow, wdRow];
             state.staff.forEach(p => {
-                const stats = getPersonMonthlyStats(p, monthData, days, y, m);
-                const r = [stats.satOffDisp, stats.sunOffDisp, p.position, p.name];
-                for (let d = 1; d <= days; d++) {
-                    r.push(monthData[p.id]?.[d]?.shift || '');
-                }
-                r.push(stats.leaveDisp, stats.nightDisp, stats.satNightDisp, stats.sunNightDisp);
+                const r = ['', '', p.position, p.name];
+                for (let d = 1; d <= days; d++) r.push('');
+                r.push('', '', '', '');
                 aoa.push(r);
             });
 
             const ws = XLSX.utils.aoa_to_sheet(aoa);
             const wb = XLSX.utils.book_new();
-            XLSX.utils.book_append_sheet(wb, ws, `${y}年${m}月班表`);
-            XLSX.writeFile(wb, `醫療服務組標準匯入範本_${y}年${m}月.xlsx`);
-            showToast(`已下載 ${y}年${m}月 標準匯入範本`);
+            XLSX.utils.book_append_sheet(wb, ws, `${ty}年${tm}月班表`);
+            XLSX.writeFile(wb, `醫療服務組標準班表匯入範本_${ty}年${tm}月.xlsx`);
+            showToast(`已下載 ${ty}年${tm}月 標準匯入範本`);
         }
 
-        function handleExcelFileSelect(event) {
-            const file = event.target.files?.[0];
+        function handleExcelFileSelect(evt) {
+            const file = evt.target.files?.[0];
             if (!file) return;
             document.getElementById('selectedExcelFileName').textContent = file.name;
+
+            const ty = parseInt(document.getElementById('importTargetYearSelect').value, 10);
+            const tm = parseInt(document.getElementById('importTargetMonthSelect').value, 10);
+            const days = getDaysInMonth(ty, tm);
 
             const reader = new FileReader();
             reader.onload = function(e) {
@@ -4036,48 +4043,50 @@
                     const sheet = wb.Sheets[wb.SheetNames[0]];
                     const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
 
-                    let headerRowIdx = -1;
-                    let nameColIdx = -1;
+                    let dayHeaderRowIdx = -1;
                     let day1ColIdx = -1;
+                    let nameColIdx = -1;
 
-                    for (let r = 0; r < Math.min(rows.length, 10); r++) {
-                        const row = rows[r].map(v => String(v).trim());
-                        const nIdx = row.findIndex(c => c === '姓名');
-                        const d1Idx = row.findIndex(c => c === '1' || c === '1日');
-                        if (nIdx !== -1 && d1Idx !== -1) {
-                            headerRowIdx = r;
-                            nameColIdx = nIdx;
-                            day1ColIdx = d1Idx;
-                            break;
+                    for (let r = 0; r < Math.min(rows.length, 15); r++) {
+                        const row = rows[r];
+                        for (let c = 0; c < row.length; c++) {
+                            const val = String(row[c] || '').trim();
+                            if (val === '姓名' && nameColIdx === -1) nameColIdx = c;
+                            if (val === '1' && day1ColIdx === -1) {
+                                if (String(row[c + 1] || '').trim() === '2') {
+                                    dayHeaderRowIdx = r;
+                                    day1ColIdx = c;
+                                }
+                            }
                         }
+                        if (dayHeaderRowIdx !== -1 && nameColIdx !== -1) break;
                     }
 
-                    if (headerRowIdx === -1) {
-                        showToast('無法辨識表頭（需包含「姓名」與日期「1」欄位），建議下載標準匯入範本', 'error');
-                        return;
+                    if (day1ColIdx === -1) {
+                        dayHeaderRowIdx = 1;
+                        day1ColIdx = 4;
                     }
+                    if (nameColIdx === -1) nameColIdx = 3;
 
-                    const targetY = parseInt(document.getElementById('importTargetYearSelect').value, 10);
-                    const targetM = parseInt(document.getElementById('importTargetMonthSelect').value, 10);
-                    const maxDays = getDaysInMonth(targetY, targetM);
+                    const parsedMonth = {};
+                    const matchedLabels = [];
 
-                    const importedMap = {};
-                    const matchedSummaries = [];
-                    let matchedCount = 0;
+                    for (let r = dayHeaderRowIdx + 1; r < rows.length; r++) {
+                        const row = rows[r];
+                        if (!row || row.length === 0) continue;
+                        const cellName = String(row[nameColIdx] || '').trim();
+                        if (!cellName) continue;
 
-                    for (let r = headerRowIdx + 1; r < rows.length; r++) {
-                        const rawName = String(rows[r][nameColIdx] || '').trim();
-                        if (!rawName) continue;
-                        const person = state.staff.find(s => s.name === rawName || s.fullName === rawName || (s.fullName && s.fullName.endsWith(rawName)));
-                        if (!person) continue;
+                        const staff = state.staff.find(s =>
+                            s.name === cellName || s.fullName === cellName || (s.fullName && s.fullName.endsWith(cellName))
+                        );
+                        if (!staff) continue;
 
-                        matchedCount++;
-                        importedMap[person.id] = {};
-                        const sampleShifts = [];
-                        for (let d = 1; d <= maxDays; d++) {
-                            const val = String(rows[r][day1ColIdx + (d - 1)] || '').trim();
-                            importedMap[person.id][d] = {
-                                shift: val,
+                        parsedMonth[staff.id] = {};
+                        for (let d = 1; d <= days; d++) {
+                            const shiftVal = String(row[day1ColIdx + d - 1] || '').trim();
+                            parsedMonth[staff.id][d] = {
+                                shift: shiftVal,
                                 overtime: false,
                                 temp: false,
                                 addHours: 0,
@@ -4085,45 +4094,52 @@
                                 annualBorrowHours: 0,
                                 note: ''
                             };
-                            if (d <= 5 && val) sampleShifts.push(`${d}日:${val}`);
                         }
-                        matchedSummaries.push(`${person.position} ${person.fullName || person.name}（${sampleShifts.join('、')}...）`);
+                        matchedLabels.push(`${staff.position} ${staff.name}`);
                     }
 
-                    parsedExcelImportData = { targetY, targetM, importedMap, fileName: file.name };
-                    document.getElementById('excelMatchedBadge').textContent = `已匹配 ${matchedCount} / ${state.staff.length} 人`;
-                    document.getElementById('excelImportPreviewList').innerHTML = matchedSummaries.join('<br>') || '未匹配到同仁姓名列';
+                    if (matchedLabels.length === 0) {
+                        showToast('無法辨識 Excel 中的同仁姓名，請確認是否使用標準範本格式', 'error');
+                        return;
+                    }
+
+                    parsedExcelImportData = { year: ty, month: tm, monthObj: parsedMonth, matchedCount: matchedLabels.length, matchedLabels };
+
+                    document.getElementById('excelMatchedBadge').textContent = `已匹配 ${matchedLabels.length} / ${state.staff.length} 人`;
+                    document.getElementById('excelImportPreviewList').textContent = matchedLabels.join('、');
                     document.getElementById('excelImportPreview').classList.remove('hidden');
-                    document.getElementById('confirmApplyExcelBtn').disabled = matchedCount === 0;
+                    document.getElementById('confirmApplyExcelBtn').disabled = false;
+                    showToast(`解析成功！已匹配 ${matchedLabels.length} 位同仁班表`);
                 } catch (err) {
                     console.error(err);
-                    showToast('Excel 解析失敗，請確認檔案格式為 .xlsx 或 .xls', 'error');
+                    showToast('讀取 Excel 檔案失敗，請確認檔案格式為 .xlsx 或 .xls', 'error');
                 }
             };
             reader.readAsArrayBuffer(file);
         }
 
         function applyParsedExcelImport() {
-            if (!parsedExcelImportData || !isSupervisor()) return;
-            const { targetY, targetM, importedMap, fileName } = parsedExcelImportData;
-            const ymKey = `${targetY}-${targetM}`;
+            if (!parsedExcelImportData) return;
+            const { year, month, monthObj, matchedCount } = parsedExcelImportData;
+            const ymKey = `${year}-${month}`;
             const pureOpName = getStaffPureName(state.currentUser);
-            state.schedules[ymKey] = importedMap;
-            state.year = targetY;
-            state.month = targetM;
-            document.getElementById('mainYearSelect').value = String(targetY);
-            document.getElementById('mainMonthSelect').value = String(targetM);
+            state.schedules[ymKey] = monthObj;
+            state.year = year;
+            state.month = month;
+
+            document.getElementById('mainYearSelect').value = String(year);
+            document.getElementById('mainMonthSelect').value = String(month);
 
             state.logs.unshift({
                 id: 'LOG_IMP_' + Date.now(),
                 timestamp: formatNowTimestamp(),
                 operator: pureOpName,
-                date: `${targetY}-${String(targetM).padStart(2, '0')}-01`,
+                date: `${year}-${String(month).padStart(2, '0')}-01`,
                 targetId: 'IMPORT',
-                targetName: `全組 ${Object.keys(importedMap).length} 人`,
-                oldShift: '原班表',
+                targetName: `匯入 ${matchedCount} 人`,
+                oldShift: '舊版／空白',
                 newShift: 'Excel 匯入',
-                detail: `匯入排班檔案「${fileName}」並同步雲端`,
+                detail: `主管匯入 ${year}年${month}月 Excel 排班表並帶入主畫面`,
                 hrStatus: 'confirmed',
                 hrConfirmedBy: pureOpName,
                 hrConfirmedAt: formatRocTimestamp()
@@ -4133,15 +4149,10 @@
             closeModal('excelImportModal');
             updateAuthUI();
             renderMainSchedule();
-            showToast(`已成功匯入 ${targetY}年${targetM}月 班表並完成雲端同步`);
+            showToast(`已成功匯入並套用 ${year}年${month}月 班表（共 ${matchedCount} 人）`);
         }
 
         function exportScheduleToExcel() {
-            if (!state.currentUser) {
-                showToast('請先登入人事號後匯出 Excel 班表', 'warning');
-                openAuthModal();
-                return;
-            }
             const y = state.year;
             const m = state.month;
             const days = getDaysInMonth(y, m);
@@ -4149,16 +4160,16 @@
             ensureMonthScheduleLoaded(y, m);
             const monthData = state.schedules[ymKey] || {};
 
-            const rowHeader1 = ['休六天數', '休日天數', '班別', '姓名'];
-            const rowHeader2 = ['', '', '', ''];
+            const headerRow = ['休六天數', '休日天數', '班別', '姓名'];
+            const wdRow = ['', '', '', ''];
             for (let d = 1; d <= days; d++) {
-                rowHeader1.push(d);
-                rowHeader2.push(getWeekdayLabel(y, m, d));
+                headerRow.push(d);
+                wdRow.push(getWeekdayLabel(y, m, d));
             }
-            rowHeader1.push('休假天數', '小夜天數', '上六小夜', '上日小夜');
-            rowHeader2.push('', '', '', '');
+            headerRow.push('休假天數', '小夜天數', '上六小夜', '上日小夜');
 
-            const aoa = [rowHeader1, rowHeader2];
+            const aoa = [[`${y - 1911}年${m}月醫療服務組班表`], headerRow, wdRow];
+
             state.staff.forEach(p => {
                 const stats = getPersonMonthlyStats(p, monthData, days, y, m);
                 const r = [stats.satOffDisp, stats.sunOffDisp, p.position, p.name];
@@ -4173,35 +4184,70 @@
             const wb = XLSX.utils.book_new();
             XLSX.utils.book_append_sheet(wb, ws, `${y}年${m}月班表`);
             XLSX.writeFile(wb, `醫療服務組智慧雲端班表_${y}年${m}月.xlsx`);
-            showToast(`已匯出 ${y}年${m}月 班表 Excel 檔案`);
+            showToast(`已匯出 ${y}年${m}月 班表 Excel`);
         }
 
-        // ==================== 初始化啟動 ====================
-        document.addEventListener('click', () => {
+        function onMainYearMonthChange() {
+            state.year = parseInt(document.getElementById('mainYearSelect').value, 10);
+            state.month = parseInt(document.getElementById('mainMonthSelect').value, 10);
+            ensureMonthScheduleLoaded(state.year, state.month);
+            updateAuthUI();
+            renderMainSchedule();
+        }
+
+        // 點擊頁面空白處自動收合主管維護下拉選單
+        document.addEventListener('click', (evt) => {
             const menu = document.getElementById('supervisorDropdownMenu');
             if (menu && !menu.classList.contains('hidden')) {
                 menu.classList.add('hidden');
             }
         });
 
-        window.addEventListener('DOMContentLoaded', async () => {
+        // 啟動初始化
+        window.addEventListener('DOMContentLoaded', () => {
             loadState();
             state.year = state.defaultYear || 2027;
             state.month = state.defaultMonth || 1;
-            const yearSel = document.getElementById('mainYearSelect');
-            const monthSel = document.getElementById('mainMonthSelect');
-            if (yearSel) yearSel.value = String(state.year);
-            if (monthSel) monthSel.value = String(state.month);
+            document.getElementById('mainYearSelect').value = String(state.year);
+            document.getElementById('mainMonthSelect').value = String(state.month);
+            ensureMonthScheduleLoaded(state.year, state.month);
             refreshLastSyncTimeDisplay();
             updateAuthUI();
             renderMainSchedule();
-            checkAndShowLoginPendingModal();
 
-            await pullStateFromCloud({ silent: true, isInitial: true });
+            // 啟動後立即從 Google 雲端試算表同步最新跨裝置資料
+            pullStateFromCloud({ silent: true, isInitial: true });
+
+            // 若原本已經在登入狀態，重新整理頁面時也主動檢查並彈出未確認提醒視窗
+            if (state.currentUser) {
+                setTimeout(() => checkAndShowLoginPendingModal(), 250);
+            }
+
+            // 每 10 秒自動背景校對一次雲端最新版本，確保手機與電腦即時同步
             setInterval(() => {
                 pullStateFromCloud({ silent: true, isInitial: false });
             }, 10000);
         });
     </script>
+
+    <!-- ==================== 彈窗 11：登入後行政排班未確認中央提醒視窗 ==================== -->
+    <div id="loginPendingAlertModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden animate-modal">
+            <div id="loginPendingAlertHeader" class="bg-rose-600 px-5 py-4 text-white flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                    <span class="text-xl">🔔</span>
+                    <h3 id="loginPendingAlertTitle" class="font-black text-base">行政排班改班尚未完成確認提醒</h3>
+                </div>
+                <button type="button" onclick="closeModal('loginPendingAlertModal')" class="text-white/80 hover:text-white p-1">✕</button>
+            </div>
+            <div class="p-5 space-y-4 text-xs">
+                <div id="loginPendingAlertBody" class="bg-rose-50/70 border border-rose-200 rounded-2xl p-4 text-slate-800 space-y-2 leading-relaxed font-bold"></div>
+                <div class="flex items-center justify-end gap-2 pt-1">
+                    <button type="button" onclick="closeModal('loginPendingAlertModal')" class="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold">稍後處理</button>
+                    <button type="button" onclick="closeModal('loginPendingAlertModal'); openLogsModal();" class="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-extrabold shadow">立即前往異動紀錄確認</button>
+                </div>
+            </div>
+        </div>
+    </div>
 </body>
 </html>
